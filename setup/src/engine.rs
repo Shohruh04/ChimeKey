@@ -26,6 +26,7 @@ const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[derive(Clone)]
 pub struct Locations {
     pub default: PathBuf,
+    legacy: PathBuf,
     links: [PathBuf; 2],
     preference: PathBuf,
     #[cfg(test)]
@@ -48,9 +49,10 @@ fn command(root: &Path) -> String {
 
 impl Locations {
     pub fn current() -> Result<Self> {
-        let [local, menu, desktop] = platform::folders()?;
+        let [local, menu, desktop, program_files] = platform::folders()?;
         Ok(Self {
-            default: local.join(r"Programs\ChimeKey"),
+            default: program_files.join("ChimeKey"),
+            legacy: local.join(r"Programs\ChimeKey"),
             links: [menu.join("ChimeKey.lnk"), desktop.join("ChimeKey.lnk")],
             preference: local.join(r"ChimeKey\auto-update.enabled"),
             #[cfg(test)]
@@ -119,12 +121,12 @@ impl Plan {
     pub fn new(paths: Locations, remove: bool) -> Result<Self> {
         let mut previous = paths.read()?;
         let mut portable = false;
-        if !remove && previous.is_none() && paths.default.join("ChimeKey.exe").is_file() {
+        if !remove && previous.is_none() && paths.legacy.join("ChimeKey.exe").is_file() {
             let files: BTreeMap<String, String> =
                 serde_json::from_str(include_str!("../preview-0.1.0.json"))?;
-            if files::verify(&paths.default.join("ChimeKey.exe"), &files["ChimeKey.exe"])? {
+            if files::verify(&paths.legacy.join("ChimeKey.exe"), &files["ChimeKey.exe"])? {
                 previous = Some(Receipt {
-                    location: paths.default.clone(),
+                    location: paths.legacy.clone(),
                     version: "0.1.0".into(),
                     files,
                     shortcuts: [true, false],
@@ -164,13 +166,18 @@ impl Plan {
                 packs.insert(asset.name.into());
             }
         }
-        if packs.is_empty()
-            && let Some(asset) = ASSETS
-                .iter()
-                .find(|a| a.name == "models/en-ru-uk.tzf.gz")
-                .or_else(|| ASSETS.iter().find(|a| !a.label.is_empty()))
-        {
-            packs.insert(asset.name.into());
+        if packs.is_empty() {
+            packs.extend(
+                ASSETS
+                    .iter()
+                    .filter(|a| matches!(a.name, "models/en-ru-uk.tzf.gz" | "models/uz.tzf.gz"))
+                    .map(|a| a.name.to_owned()),
+            );
+            if packs.is_empty()
+                && let Some(asset) = ASSETS.iter().find(|a| !a.label.is_empty())
+            {
+                packs.insert(asset.name.into());
+            }
         }
         Ok(Self {
             paths,

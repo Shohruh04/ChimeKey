@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "chimekey"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "flate2",
  "gpui",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "chimekey-setup"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "gpui",

@@ -97,16 +97,12 @@ impl App {
             "Mic access denied. Review your Windows microphone settings.",
             true,
         );
-        self.controls();
         tray::show(self.hwnd);
-        if msg(
-            self.hwnd,
-            "ChimeKey needs your microphone to transcribe your voice.\n\nOpen Windows microphone settings? Turn on Microphone access and Let desktop apps access your microphone, then try again. If your organization controls these settings, contact your administrator.\n\nYou can still use Import WAV without a microphone.",
-            MB_ICONINFORMATION | MB_YESNO | MB_DEFBUTTON2,
-        ) == IDYES
-        {
-            self.action(PRIVACY);
-        }
+        // The permission action stays inside ChimeKey. Only Windows presents
+        // a consent prompt. A denied request never starts capture automatically.
+        self.settings = false;
+        self.about = false;
+        self.controls();
     }
 }
 

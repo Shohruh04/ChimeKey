@@ -67,7 +67,19 @@ pub fn installed(dir: &Path) -> Vec<Language> {
             }
         }
     }
-    choices.sort_by(|a, b| a.name.cmp(&b.name));
+    choices.sort_by_key(|language| {
+        (
+            match language.code.as_str() {
+                "en" => 0,
+                "ru" => 1,
+                "uz-Latn" => 2,
+                "uz-Cyrl" => 3,
+                "uz-Latin-Russian" => 4,
+                _ => 5,
+            },
+            language.name.clone(),
+        )
+    });
     choices
 }
 

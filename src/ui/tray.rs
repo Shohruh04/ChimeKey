@@ -1,5 +1,5 @@
 //! One visible notification icon and a per-user sign-in preference.
-//! The executable lives in a stable, user-writable folder and never requests elevation.
+//! The sign-in launch uses the same Windows consent flow as a manual launch.
 use super::*;
 use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::{System::Registry::*, UI::Shell::*};
@@ -136,7 +136,6 @@ const WINDOW: usize = 1;
 const STOP: usize = 2;
 const QUIT: usize = 4;
 const CANCEL: usize = 5;
-const FIRST_LANGUAGE: usize = 1000;
 
 pub(super) fn build_menu(app: &App) -> HMENU {
     unsafe {
@@ -287,6 +286,9 @@ fn dispatch(app: &mut App, pick: usize) {
             show(app.hwnd);
         }
         return;
+    }
+    if app.audio_guide.is_some() && pick != WINDOW && pick != QUIT {
+        app.action(CLOSE_GUIDE);
     }
     let idle = app.active.is_none();
     let can_start = idle && !app.choices.is_empty();

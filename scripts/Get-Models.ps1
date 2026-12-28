@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string[]]$Packs = @('en-ru-uk'), [string]$SourceDirectory)
+param([string[]]$Packs = @('en-ru-uk', 'uz'), [string]$SourceDirectory)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

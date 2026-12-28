@@ -1,6 +1,8 @@
 //! GPUI owns the visible windows. A hidden Windows session window receives
 //! shortcuts, tray commands, power notifications and setup's safe exit request.
+mod dialog;
 mod kit;
+mod language;
 mod microphone;
 mod overlay;
 mod paint;
@@ -52,6 +54,9 @@ const STARTUP: usize = 115;
 const IMPORT: usize = 116;
 const SOUND: usize = 117;
 const PRIVACY: usize = 118;
+const DISMISS_LANGUAGE: usize = 119;
+const CLOSE_GUIDE: usize = 121;
+const FIRST_LANGUAGE: usize = 1000;
 const HOTKEY: i32 = 1;
 const LIVE: usize = 1;
 const UPDATES: usize = 2;
@@ -69,6 +74,8 @@ struct App {
     overlay: HWND,
     session: HWND,
     words: Vocabulary,
+    dialog: Option<dialog::Native>,
+    audio_guide: Option<dialog::Guide>,
     draft: gpui::SharedString,
     scroll: gpui::ScrollHandle,
     include_mic: bool,
@@ -77,6 +84,7 @@ struct App {
     auto: bool,
     about: bool,
     choices: Vec<Language>,
+    language_menu: Option<language::Menu>,
     tray_ready: bool,
     hotkey: bool,
     meeting: bool,
@@ -126,6 +134,8 @@ impl App {
             overlay: null_mut(),
             session,
             words: Vocabulary::new(hwnd, session),
+            dialog: None,
+            audio_guide: None,
             draft: Default::default(),
             scroll: Default::default(),
             include_mic: false,
@@ -138,6 +148,7 @@ impl App {
             meeting: false,
             settings: false,
             selected: initial,
+            language_menu: None,
             active: None,
             seconds: 0,
             status: status.into(),
@@ -161,38 +172,8 @@ impl App {
     fn has_text(&self) -> bool {
         !self.draft.is_empty()
     }
-    fn languages(&mut self) {
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return;
-            }
-            for (i, item) in self.choices.iter().enumerate() {
-                let flags = if i == self.selected {
-                    MF_CHECKED
-                } else {
-                    MF_STRING
-                };
-                AppendMenuW(menu, flags, i + 1, wide(&item.name).as_ptr());
-            }
-            let top = menu_position(self.hwnd, 750, 73);
-            let selection = TrackPopupMenu(
-                menu,
-                TPM_RIGHTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                top.x,
-                top.y,
-                0,
-                self.hwnd,
-                null(),
-            );
-            DestroyMenu(menu);
-            if selection > 0 && selection as usize <= self.choices.len() {
-                self.select_language(selection as usize - 1);
-            }
-        }
-    }
-
     fn select_language(&mut self, index: usize) {
+        self.dismiss_languages();
         self.selected = index;
         redraw(self.hwnd);
     }
@@ -240,8 +221,36 @@ impl App {
         if self.tray_ready {
             tray::notify(self.session, NIM_MODIFY, self.tray_tip());
         }
-        self.words.show(self.settings && !self.about);
+        self.words.show(
+            self.settings
+                && !self.about
+                && self.language_menu.is_none()
+                && self.audio_guide.is_none(),
+        );
         redraw(self.hwnd);
+    }
+
+    fn close_to_tray(&mut self) {
+        self.audio_guide = None;
+        self.dismiss_languages();
+        // Closing must never leave a live mic or loopback running out of sight.
+        // A WAV import has no live input and can safely finish in the tray.
+        if !self.importing() && self.active.as_ref().is_some_and(|r| !r.control.stopped()) {
+            self.stop(false);
+        }
+        self.tray_ready = tray::notify(self.session, NIM_MODIFY, self.tray_tip())
+            || tray::notify(self.session, NIM_ADD, self.tray_tip());
+        // Keep a way back to the window while Explorer is unavailable.
+        unsafe {
+            ShowWindow(
+                self.hwnd,
+                if self.tray_ready {
+                    SW_HIDE
+                } else {
+                    SW_MINIMIZE
+                },
+            );
+        }
     }
     fn status(&mut self, text: &str, error: bool) {
         self.status = text.to_owned();
@@ -291,10 +300,11 @@ impl App {
         if self.active.is_some() || self.awaiting_permission {
             return;
         }
+        self.dismiss_languages();
         let index = self.selected;
-        let Some(language) = self.choices.get(index).cloned() else {
+        if self.audio_guide.is_some() || self.choices.get(index).is_none() {
             return;
-        };
+        }
         let mode = if shortcut {
             self.about = false;
             self.settings = false;
@@ -309,49 +319,35 @@ impl App {
             } else {
                 "Start transcribing all computer audio?\n\nYour microphone will stay off. Other apps and notifications can be heard.\n\nChoose OK only if everyone has agreed."
             };
-            if msg(
-                self.hwnd,
-                message,
-                MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2,
-            ) != IDOK
-            {
-                return;
-            }
-            Mode::Meeting { mic }
+            self.native(
+                move |app| {
+                    msg(
+                        app.hwnd,
+                        message,
+                        MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2,
+                    )
+                },
+                move |app, answer| {
+                    if answer == IDOK {
+                        app.begin_live(Mode::Meeting { mic });
+                    }
+                },
+            );
+            return;
         } else {
             Mode::Dictation { target: None }
+        };
+        self.begin_live(mode);
+    }
+
+    fn begin_live(&mut self, mode: Mode) {
+        let Some(language) = self.choices.get(self.selected).cloned() else {
+            return;
         };
         if mode.uses_mic() && !self.check_microphone() {
             return;
         }
         self.begin(Recording::start(mode, language, self.words.text()));
-    }
-
-    fn import_wav(&mut self) {
-        use std::os::windows::ffi::OsStringExt;
-        let Some(language) = self.choices.get(self.selected).cloned() else {
-            return;
-        };
-        let mut name = vec![0u16; 32768];
-        let filter = wide("WAV audio (*.wav)\0*.wav\0");
-        let mut dialog = OPENFILENAMEW {
-            lStructSize: size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: self.hwnd,
-            lpstrFilter: filter.as_ptr(),
-            lpstrFile: name.as_mut_ptr(),
-            nMaxFile: name.len() as u32,
-            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY,
-            ..Default::default()
-        };
-        if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
-            return;
-        }
-        let path = std::ffi::OsString::from_wide(
-            &name[..name.iter().position(|c| *c == 0).unwrap_or(name.len())],
-        );
-        self.settings = false;
-        self.meeting = false;
-        self.begin(Recording::import(path.into(), language, self.words.text()));
     }
 
     fn begin(&mut self, recording: Recording) {
@@ -539,7 +535,7 @@ impl App {
     }
 
     fn update_tick(&mut self) {
-        if self.active.is_some() || self.awaiting_permission {
+        if self.active.is_some() || self.awaiting_permission || self.audio_guide.is_some() {
             return;
         }
         let Some(task) = &self.update_task else {
@@ -570,12 +566,25 @@ impl App {
                     "Install ChimeKey {}?\n\nYour current session will stay open. The new version starts the next time you open ChimeKey.",
                     release.version
                 );
-                if self.automatic || msg(self.hwnd, &question, MB_YESNO | MB_ICONQUESTION) == IDYES
-                {
-                    self.update_task = Some(updates::start(Some(release)));
-                    self.status("Downloading an update from GitHub…", false);
+                if self.automatic {
+                    self.download(release);
                 } else {
-                    self.status("Update postponed.", false);
+                    self.native(
+                        move |app| {
+                            msg(
+                                app.hwnd,
+                                &question,
+                                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                            )
+                        },
+                        move |app, answer| {
+                            if answer == IDYES {
+                                app.download(release);
+                            } else {
+                                app.status("Update postponed.", false);
+                            }
+                        },
+                    );
                 }
             }
             Ok(updates::Status::Downloaded(release, bytes)) => {
@@ -595,50 +604,42 @@ impl App {
         self.controls();
     }
 
-    fn save(&mut self) {
-        let draft = self.draft.replace('\n', "\r\n");
-        if draft.is_empty() {
-            self.status("There’s no transcript to save yet.", false);
-            return;
-        }
-        let mut name = vec![0u16; 32768];
-        let file = wide(if self.meeting {
-            "Meeting.txt"
-        } else {
-            "Dictation.txt"
-        });
-        name[..file.len()].copy_from_slice(&file);
-        let filter = wide("Text documents (*.txt)\0*.txt\0");
-        let mut dlg = OPENFILENAMEW {
-            lStructSize: size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: self.hwnd,
-            lpstrFilter: filter.as_ptr(),
-            lpstrFile: name.as_mut_ptr(),
-            nMaxFile: name.len() as u32,
-            lpstrDefExt: w!("txt"),
-            Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-            ..Default::default()
-        };
-        if unsafe { GetSaveFileNameW(&mut dlg) } != 0 {
-            use std::os::windows::ffi::OsStringExt;
-            let path = std::ffi::OsString::from_wide(
-                &name[..name.iter().position(|c| *c == 0).unwrap_or(name.len())],
-            );
-            match std::fs::write(path, draft) {
-                Ok(()) => self.status("Saved a plain text file.", false),
-                Err(e) => self.status(&format!("Could not save the transcript. {e}"), true),
-            }
-        }
+    fn download(&mut self, release: updates::Release) {
+        self.update_task = Some(updates::start(Some(release)));
+        self.status("Downloading an update from GitHub…", false);
     }
 
     fn action(&mut self, id: usize) {
+        if self.audio_guide.is_some() {
+            if id == CLOSE_GUIDE {
+                self.audio_guide = None;
+                self.controls();
+            }
+            return;
+        }
+        if id == LANGUAGE && self.active.is_none() && !self.awaiting_permission {
+            self.toggle_languages();
+            return;
+        }
+        if self.language_menu.is_some() {
+            if id == language::UZBEK_ROW {
+                self.select_uzbek();
+                return;
+            }
+            if let Some(index) = id.checked_sub(FIRST_LANGUAGE)
+                && index < self.choices.len()
+            {
+                self.select_language(index);
+                return;
+            }
+            self.dismiss_languages();
+        }
         match id {
             SETTINGS if self.active.is_none() => {
                 self.about = false;
                 self.settings = !self.settings;
                 self.controls();
             }
-            LANGUAGE if self.active.is_none() => self.languages(),
             DICTATE | MEETING if self.active.is_none() => {
                 self.about = false;
                 self.settings = false;
@@ -680,33 +681,9 @@ impl App {
                     self.status("There’s no transcript to copy yet.", false);
                 }
             }
-            SOUND | PRIVACY if self.active.is_none() => unsafe {
-                let result = windows_sys::Win32::UI::Shell::ShellExecuteW(
-                    self.hwnd,
-                    w!("open"),
-                    if id == PRIVACY {
-                        w!("ms-settings:privacy-microphone")
-                    } else {
-                        w!("ms-settings:sound")
-                    },
-                    null(),
-                    null(),
-                    SW_SHOWNORMAL,
-                );
-                if (result as isize) <= 32 {
-                    msg(
-                        self.hwnd,
-                        if id == PRIVACY {
-                            "Open Windows Settings, then Privacy & security and Microphone."
-                        } else {
-                            "Open Windows Settings, then System and Sound."
-                        },
-                        MB_ICONINFORMATION,
-                    );
-                }
-            },
+            SOUND | PRIVACY if self.active.is_none() => self.open_settings(id == PRIVACY),
             IMPORT if self.active.is_none() => self.import_wav(),
-            SAVE => self.save(),
+            SAVE if self.active.is_none() => self.save(),
             CHECK => self.check(false),
             STARTUP => self.toggle_startup(!self.startup),
             MIC if self.active.is_none() => {
@@ -746,13 +723,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         match message {
             tray::CALLBACK if wp == 1 && lp as u32 == WM_RBUTTONUP => {
                 tray::menu(hwnd);
+                dialog::run_pending();
                 return 0;
             }
             // Setup may close an idle session, but never discard an unsaved draft,
             // vocabulary, or an active capture. A modal dialog also blocks exit.
             crate::installation::REQUEST_EXIT => {
                 let ready = APP.with(|cell| {
-                    cell.try_borrow().is_ok_and(|s| {
+                    cell.try_borrow_mut().is_ok_and(|s| {
                         s.as_ref().is_some_and(|app| {
                             app.active.is_none()
                                 && !app.awaiting_permission
@@ -817,10 +795,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                             ShowWindow(app.hwnd, SW_HIDE);
                         }
                         microphone::RESULT => app.permission_result(wp == 1),
-                        WM_COMMAND if !app.awaiting_permission => app.action(wp & 0xffff),
+                        WM_COMMAND
+                            if !app.awaiting_permission
+                                && (IsWindowVisible(app.hwnd) != 0 || wp == DISMISS_LANGUAGE) =>
+                        {
+                            app.action(wp & 0xffff)
+                        }
                         WM_HOTKEY if wp == HOTKEY as usize && down(VK_SPACE) => app.start(true),
                         WM_TIMER if wp == LIVE => app.tick(),
-                        WM_TIMER if wp == UPDATES => app.update_tick(),
+                        WM_TIMER if wp == UPDATES => {
+                            if !app.tray_ready {
+                                app.tray_ready = tray::notify(hwnd, NIM_ADD, app.tray_tip())
+                                    || tray::notify(hwnd, NIM_MODIFY, app.tray_tip());
+                                if app.tray_ready && IsIconic(app.hwnd) != 0 {
+                                    ShowWindow(app.hwnd, SW_HIDE);
+                                }
+                            }
+                            app.update_tick();
+                        }
                         WM_TIMER if wp == HIDE => {
                             KillTimer(hwnd, HIDE);
                             if !app.active.as_ref().is_some_and(|a| a.mode.shortcut()) {
@@ -829,22 +821,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         }
                         WM_WTSSESSION_CHANGE if wp == WTS_SESSION_LOCK as usize => app.stop(true),
                         WM_POWERBROADCAST if wp == PBT_APMSUSPEND as usize => app.stop(true),
-                        WM_CLOSE => {
-                            if app.active.is_some() {
-                                app.stop(false);
-                                return true;
-                            }
-                            if app.tray_ready {
-                                ShowWindow(app.hwnd, SW_HIDE);
-                            } else {
-                                DestroyWindow(hwnd);
-                            }
-                        }
+                        WM_CLOSE => app.close_to_tray(),
                         _ => return false,
                     }
                     true
                 });
                 if handled {
+                    if matches!(message, WM_COMMAND | WM_HOTKEY | WM_TIMER) {
+                        dialog::run_pending();
+                    }
                     return 0;
                 }
             }
@@ -866,6 +851,9 @@ pub fn run() {
             } else {
                 1
             });
+        }
+        if !crate::elevation::approved(background) {
+            return;
         }
         if std::env::args_os().any(|a| a == "--enable-startup") && tray::startup(true).is_err() {
             std::process::exit(2);

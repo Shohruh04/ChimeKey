@@ -65,7 +65,7 @@ fn take_path(value: PWSTR) -> Result<PathBuf> {
     Ok(PathBuf::from(path?))
 }
 
-pub fn folders() -> Result<[PathBuf; 3]> {
+pub fn folders() -> Result<[PathBuf; 4]> {
     fn known(id: &GUID) -> Result<PathBuf> {
         take_path(unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)? })
     }
@@ -73,6 +73,7 @@ pub fn folders() -> Result<[PathBuf; 3]> {
         known(&FOLDERID_LocalAppData)?,
         known(&FOLDERID_Programs)?,
         known(&FOLDERID_Desktop)?,
+        known(&FOLDERID_ProgramFiles)?,
     ])
 }
 

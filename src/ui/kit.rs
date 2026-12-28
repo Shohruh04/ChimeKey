@@ -309,7 +309,7 @@ impl<'a> Kit<'a> {
             .child(first)
             .child(div().italic().text_color(rgb(accent)).child(second))
     }
-    fn target(&self, item: Div, id: usize, name: &str, enabled: bool) -> Stateful<Div> {
+    pub fn target(&self, item: Div, id: usize, name: &str, enabled: bool) -> Stateful<Div> {
         let item = item
             .id(("action", id))
             .role(Role::Button)

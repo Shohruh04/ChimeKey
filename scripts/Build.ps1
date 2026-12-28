@@ -7,6 +7,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$originalFlags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location $root
 try {
     $localRust = Join-Path $root '.tools\rustup\toolchains\stable-x86_64-pc-windows-msvc\bin'
@@ -17,6 +18,10 @@ try {
     }
     $env:TMP = Join-Path $root 'target\build-temp'
     $env:TEMP = $env:TMP
+    # Keep local source and dependency paths out of release diagnostics.
+    $flags = if ($originalFlags) { $originalFlags } else { ($env:RUSTFLAGS -split ' ' | Where-Object { $_ }) -join [char]31 }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    $env:CARGO_ENCODED_RUSTFLAGS = (@($flags, "--remap-path-prefix=$root=.", "--remap-path-prefix=$cargoHome=cargo") | Where-Object { $_ }) -join [char]31
     New-Item -ItemType Directory -Path $env:TMP -Force | Out-Null
     function Invoke-ChimeKeyCargo {
         & cargo.exe @args
@@ -67,7 +72,7 @@ try {
         if ($bundle.VersionInfo.OriginalFilename -ne 'ChimeKey-Setup.exe') { throw 'Expected setup with a payload.' }
         Copy-Item -LiteralPath $bundle.FullName -Destination $setup -Force
         Set-ChimeKeySignature $setup
-        if (-not $CertificateThumbprint) { Write-Warning 'Local preview. Executables have no Windows publisher signature.' }
+        if (-not $CertificateThumbprint) { Write-Warning 'Executables have no Windows publisher signature.' }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $handle = [IO.File]::Open($archive,[IO.FileMode]::Create)
         try {
@@ -101,4 +106,7 @@ try {
             Get-Item -LiteralPath $path | Select-Object Name, Length
         }
     }
-} finally { Pop-Location }
+} finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $originalFlags
+    Pop-Location
+}

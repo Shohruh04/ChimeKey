@@ -1,4 +1,6 @@
 #![windows_subsystem = "windows"]
+#[path = "../../src/elevation.rs"]
+mod elevation;
 mod engine;
 mod files;
 #[path = "../../src/installation.rs"]
@@ -22,6 +24,9 @@ fn run() -> Result<()> {
 
 fn main() {
     if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
+        return;
+    }
+    if !elevation::approved(false) {
         return;
     }
     if let Err(err) = run() {

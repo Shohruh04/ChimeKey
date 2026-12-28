@@ -4,7 +4,7 @@
 
 **Turn your voice into text on Windows.** Dictate a message, draft an email or take notes during a call. ChimeKey processes speech offline on your CPU with [TinyASR](https://github.com/dkaraush/tinyasr). The dark [GPUI](https://gpui.rs/) interface uses DirectX 11. You don't need an account or CUDA.
 
-> **Windows preview** · Windows 11 x64 · The first public download hasn't been published yet. Check [Releases](https://github.com/Shohruh04/ChimeKey/releases) for future builds.
+**Windows 11 x64** · [Download ChimeKey Setup](https://github.com/Shohruh04/ChimeKey/releases/latest/download/ChimeKey-Setup.exe) · [Portable ZIP](https://github.com/Shohruh04/ChimeKey/releases/latest/download/ChimeKey-Windows-x64.zip) · [Release notes and checksums](https://github.com/Shohruh04/ChimeKey/releases/latest)
 
 ![ChimeKey on Windows with the Dictation and Meeting tabs, language menu, keyboard shortcut, Start dictation button and transcript area](docs/chimekey.png)
 
@@ -12,9 +12,13 @@
 
 ## Install on Windows
 
-1. Open **ChimeKey-Setup.exe** from your local build. Setup installs for your Windows account and includes the offline speech packs. The default local build has no Windows publisher signature.
-2. Pick a writable folder and select **Choose…** to change languages. Keep at least one speech pack selected.
+1. Download **ChimeKey-Setup.exe** from this repository's [Releases](https://github.com/Shohruh04/ChimeKey/releases/latest). Check the download before opening it. Setup includes the offline speech packs.
+2. Keep **Program Files\ChimeKey** for a new installation. Select **Choose…** to change languages. Keep at least one speech pack selected.
 3. Choose your shortcuts and whether to **Start with Windows**. Select **Install**, then **Open ChimeKey**.
+
+The v0.1.2 installer and apps have no Windows publisher signature. Windows may show an unknown publisher warning. To check a download, run `Get-FileHash .\ChimeKey-Setup.exe -Algorithm SHA256` in the download folder and compare the result with **ChimeKey-Setup.exe.sha256** on the same release. If the values differ, do not run it.
+
+**Administrator approval** is requested when you open Setup, ChimeKey or the uninstaller, including when you start the portable app. Canceling the Windows prompt stops that launch. A process already running with administrator rights continues without a second prompt. Windows registers shortcuts and startup for the account running Setup. Use a protected installation folder. Administrator approval does not override microphone privacy settings or your organization's policies.
 
 ![ChimeKey Setup with a folder picker, offline languages and three optional Windows shortcuts and startup controls](docs/setup.png)
 
@@ -26,9 +30,9 @@
 
 ## Keep ChimeKey a click away
 
-- **Open the window** by clicking the mint keyboard icon near the clock. Windows may put it under the **^** arrow. Close the idle window with **×** to keep your shortcut available.
-- **Right-click the icon** to start dictation, start a meeting, pause, change language, copy the last transcript or open settings. During recording, closing the window finishes the current transcript first.
-- **Start with Windows** launches ChimeKey in the tray when you sign in. Recording stays off. Use the tray menu or the gear to turn startup on or off. Choose **Quit ChimeKey** to exit completely.
+- **× hides the window.** ChimeKey stays in the tray with your draft and keyboard shortcut. A live recording stops and the transcript finishes in the background. A WAV import keeps running.
+- **Click the mint keyboard** near the clock to reopen ChimeKey. Look under **^** if the icon is hidden. Right-click it to start dictation, start a meeting, pause, change language, copy the last transcript or open settings.
+- **Start with Windows** requests approval at sign-in before starting in the tray. Recording stays off. Use the tray menu or the gear to turn startup on or off. If Windows can't display the tray icon, the window minimizes to the taskbar and retries. Choose **Quit ChimeKey** in the tray to exit completely.
 
 ## Choose how you want to write
 
@@ -64,7 +68,9 @@ ChimeKey checks microphone access when you start dictation or include your mic i
 
 If you see **0x80070057**, Windows couldn't open the audio stream. Select **Sound settings**, choose your input and test it in Windows. For a meeting, check your default output too. If the device works there, review [Windows microphone access](https://support.microsoft.com/en-gb/windows/privacy/turn-on-app-permissions-for-your-microphone-in-windows) and ask your administrator to check your security software's audio recording rules for **ChimeKey.exe**. Keep protection on. Return to ChimeKey and select **Try again**. **Import WAV** works independently of live audio.
 
-To check a specific copy of ChimeKey, open PowerShell in the folder containing that **ChimeKey.exe** and run this command. Different copies can have different permissions.
+If a settings shortcut fails, an in-app guide shows the manual path. Press **Win + I** and choose **System → Sound** or **Privacy & security → Microphone**. The guide keeps the transcript in the background.
+
+To check a specific copy of ChimeKey, open PowerShell in the folder containing that **ChimeKey.exe** and run this command. The diagnostic uses the current terminal's permissions. Different copies and privilege levels can have different permissions.
 
 ```powershell
 .\ChimeKey.exe --check-audio 2>&1 | Out-String
@@ -74,16 +80,18 @@ The check opens the default microphone and computer audio separately. It never s
 
 ## Languages and vocabulary
 
-Choose one spoken language per session using the globe menu. Open **Settings** (the gear) and enter names or technical terms in **Vocabulary**, separated by commas. The list lasts until you quit ChimeKey. Available languages depend on the packs installed.
+Choose **English**, **Russian** or **Uzbek** from the globe menu before you start. Uzbek uses Latin by default. Choose **Cyrillic** or **Mixed** to change the writing system. The choices depend on your installed packs.
+
+Open **Settings** (the gear) and enter names or technical terms in **Vocabulary**, separated by commas. The list lasts until you quit ChimeKey.
 
 ## Privacy and updates
 
 - Audio stays on your computer. ChimeKey does not save audio recordings or send speech to a transcription service.
-- Copy or save important text before a new session or before quitting the app. There is no automatic transcript history in this preview.
+- Copy or save important text before a new session or before quitting the app. ChimeKey keeps no automatic transcript history.
 - In **Settings**, **Check for updates** contacts GitHub. **Auto-update** is optional. It checks on launch and daily while the app is running. Installation waits for recording to finish. Choose **Quit ChimeKey** in the tray, then reopen it to use the new version.
 - Updates require a signed release manifest and a matching download. Speech recognition works without update checks.
 
-## Build the Windows preview
+## Build for Windows
 
 Use Windows 11 x64 with PowerShell 7.2 or later, stable Rust for MSVC, the Visual Studio C++ build tools and the Windows SDK. Run these commands in the repository folder.
 

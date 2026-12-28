@@ -48,18 +48,6 @@ pub fn copy_text(text: String) {
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
-pub fn menu_position(hwnd: HWND, x: i32, y: i32) -> POINT {
-    unsafe {
-        let mut r = RECT::default();
-        GetClientRect(hwnd, &mut r);
-        let mut pt = POINT {
-            x: x * r.right / WIDTH,
-            y: y * r.bottom / HEIGHT,
-        };
-        ClientToScreen(hwnd, &mut pt);
-        pt
-    }
-}
 
 // Windows' edit control provides native IME composition and accessible editing for
 // international names. The surrounding field and all actions are drawn by GPUI.
@@ -181,6 +169,9 @@ unsafe extern "system" fn parent_proc(
                 SetTextColor(dc, kit::INK.swap_bytes() >> 8);
                 SetDCBrushColor(dc, bg);
                 return GetStockObject(DC_BRUSH) as isize;
+            }
+            WM_ACTIVATE if wp & 0xffff == WA_INACTIVE as usize && session != 0 => {
+                PostMessageW(session as HWND, WM_COMMAND, DISMISS_LANGUAGE, 0);
             }
             WM_SIZE if wp == SIZE_MINIMIZED as usize && session != 0 => {
                 PostMessageW(session as HWND, WM_SIZE, wp, lp);

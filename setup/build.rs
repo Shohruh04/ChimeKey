@@ -75,13 +75,17 @@ fn main() {
                 assert!(pack["id"] != "silero_vad", "Voice detector missing");
                 continue;
             }
-            let names = pack["languages"]
-                .as_object()
-                .unwrap()
-                .values()
-                .map(|v| v.as_str().unwrap())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let names = if pack["id"] == "uz" {
+                "Uzbek".to_owned()
+            } else {
+                pack["languages"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .map(|v| v.as_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             if !names.is_empty() {
                 count += 1;
             }

@@ -31,6 +31,7 @@ impl Screen {
             .choices
             .get(app.selected)
             .map_or("No packs", |p| p.name.as_str());
+        let expanded = app.language_menu.is_some();
         let slide = self
             .motion
             .value(1, if app.meeting { 1. } else { 0. }, 220., win);
@@ -74,11 +75,17 @@ impl Screen {
                     Style::Neutral,
                     idle && !app.choices.is_empty(),
                 )
-                .pr(ui.p(14.)),
+                .pr(ui.p(14.))
+                .aria_expanded(expanded)
+                .when(expanded, |d| d.bg(rgb(0x203749)).border_color(rgb(MINT))),
             )
             .child(
-                ui.icon([717., 25., 21., 38.], "\u{e70d}", MUTED)
-                    .text_size(ui.p(12.)),
+                ui.icon(
+                    [717., 25., 21., 38.],
+                    if expanded { "\u{e70e}" } else { "\u{e70d}" },
+                    if expanded { MINT } else { MUTED },
+                )
+                .text_size(ui.p(12.)),
             )
             .child(
                 ui.button(
@@ -166,6 +173,11 @@ impl Screen {
                 Style::Neutral,
                 true,
             ));
+        }
+        if let Some(guide) = &app.audio_guide {
+            page = guide.render(page, &ui, app.session);
+        } else if let Some(menu) = &app.language_menu {
+            page = menu.render(page, &ui, app);
         }
         page
     }
@@ -493,7 +505,7 @@ fn about(mut page: Div, ui: &Kit) -> Div {
         .child(ui.label(
             [38., 158., 690., 35.],
             format!(
-                "Windows preview  ·  v{}  ·  Rust, GPUI and TinyASR",
+                "Windows x64  ·  v{}  ·  Rust, GPUI and TinyASR",
                 updates::VERSION
             ),
             14.,

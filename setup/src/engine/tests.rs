@@ -47,6 +47,7 @@ mod lifecycle {
         let keys = RegKey::load_app_key(&hive, false).context("Create temporary registry")?;
         let paths = Locations {
             default: base.join("ChimeKey"),
+            legacy: base.join("legacy/ChimeKey"),
             links: [base.join("Start.lnk"), base.join("Desktop.lnk")],
             preference: base.join("prefs/auto-update.enabled"),
             hive: Some(hive),
@@ -64,6 +65,15 @@ mod lifecycle {
         let _apartment = platform::Apartment::new()?;
         let (_dir, _keys, paths) = isolated()?;
         let mut plan = Plan::new(paths.clone(), false)?;
+        for pack in ASSETS
+            .iter()
+            .filter(|a| matches!(a.name, "models/en-ru-uk.tzf.gz" | "models/uz.tzf.gz"))
+        {
+            assert!(plan.packs.contains(pack.name));
+        }
+        if plan.packs.len() > 1 {
+            plan.packs.remove("models/uz.tzf.gz");
+        }
         plan.startup = true;
         plan.links = [true, true];
         let exe = plan.root.join("ChimeKey.exe");

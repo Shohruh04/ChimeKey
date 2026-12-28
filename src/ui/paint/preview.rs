@@ -48,11 +48,84 @@ fn render_readme() {
                 .await;
             capture(view, cx, "docs/chimekey.png");
             APP.with_borrow_mut(|s| {
+                let app = s.as_mut().unwrap();
+                assert!(app.choices.iter().all(|l| l.code != "uk"));
+                app.draft = "The meeting starts at nine.".into();
+                app.action(LANGUAGE);
+                assert!(app.language_menu.is_some());
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            capture(view, cx, "target/language-menu.png");
+            APP.with_borrow_mut(|s| {
+                let app = s.as_mut().unwrap();
+                let initial = app.selected;
+                app.language_key("down");
+                app.language_key("escape");
+                assert!(app.language_menu.is_none());
+                assert_eq!(app.selected, initial);
+                app.action(LANGUAGE);
+                app.action(DISMISS_LANGUAGE);
+                assert!(app.language_menu.is_none());
+                if let Some(ru) = app.choices.iter().position(|l| l.code == "ru") {
+                    app.action(LANGUAGE);
+                    app.action(FIRST_LANGUAGE + ru);
+                    assert_eq!(app.selected, ru);
+                    assert!(app.language_menu.is_none());
+                }
+                if app.choices.iter().any(|l| l.code == "uz-Latn") {
+                    app.action(LANGUAGE);
+                    app.action(language::UZBEK_ROW);
+                    assert_eq!(app.choices[app.selected].code, "uz-Latn");
+                    app.action(LANGUAGE);
+                    app.language_key("right");
+                    app.language_key("enter");
+                    assert_eq!(app.choices[app.selected].code, "uz-Cyrl");
+                    assert!(app.language_menu.is_none());
+                }
+                assert_eq!(app.draft.as_ref(), "The meeting starts at nine.");
+                app.select_language(initial);
+                app.draft = Default::default();
+            });
+            APP.with_borrow_mut(|s| {
                 s.as_mut()
                     .unwrap()
                     .status("Mic unavailable (0x80070057).", true)
             });
             capture(view, cx, "target/microphone-error.png");
+            // A native picker runs a nested Win32 loop. Simulate a paint and
+            // a second command during the operation, without opening a dialog.
+            APP.with_borrow_mut(|s| {
+                s.as_mut().unwrap().native(
+                    |_| {
+                        APP.with(|cell| {
+                            assert!(cell.try_borrow().unwrap().is_some());
+                            assert!(cell.try_borrow_mut().is_err());
+                        });
+                        5
+                    },
+                    |app, code| app.audio_guide = Some(dialog::Guide::new(false, code)),
+                );
+            });
+            dialog::run_pending();
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            capture(view, cx, "target/sound-guide.png");
+            APP.with_borrow_mut(|s| {
+                let app = s.as_mut().unwrap();
+                app.action(MEETING);
+                assert!(!app.meeting);
+                app.action(CLOSE_GUIDE);
+                assert!(app.audio_guide.is_none());
+                app.audio_guide = Some(dialog::Guide::new(true, 31));
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            capture(view, cx, "target/privacy-guide.png");
+            APP.with_borrow_mut(|s| s.as_mut().unwrap().action(CLOSE_GUIDE));
             APP.with_borrow_mut(|s| {
                 let app = s.as_mut().unwrap();
                 app.awaiting_permission = true;

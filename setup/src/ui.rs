@@ -526,7 +526,7 @@ impl Render for Wizard {
                         "No changes to other Windows accounts".into()
                     } else {
                         format!(
-                            "{:.1} MB   ·   No administrator access needed",
+                            "{:.1} MB   ·   Administrator approval required",
                             self.plan.size() as f64 / 1e6
                         )
                     },
@@ -632,13 +632,13 @@ fn render_setup() {
             let mut plan = Plan::new(crate::engine::Locations::current().unwrap(), false).unwrap();
             plan.previous = None;
             plan.portable = false;
-            plan.root = r"C:\Users\Alex\AppData\Local\Programs\ChimeKey".into();
+            plan.root = r"C:\Program Files\ChimeKey".into();
             plan.links = [true, false];
             plan.startup = false;
             plan.packs = ASSETS
                 .iter()
                 .filter(|a| !a.label.is_empty())
-                .take(1)
+                .filter(|a| matches!(a.name, "models/en-ru-uk.tzf.gz" | "models/uz.tzf.gz"))
                 .map(|a| a.name.to_owned())
                 .collect();
             cx.new(|_| Wizard::new(h, plan))

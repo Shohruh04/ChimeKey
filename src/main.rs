@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod capture;
+mod elevation;
 mod engine;
 mod input;
 mod installation;
