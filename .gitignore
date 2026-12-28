@@ -1,0 +1,9 @@
+/.tools/
+/target/
+/models/
+/dist/
+*.pdb
+*.wav
+*.pcm
+*.raw
+*.log

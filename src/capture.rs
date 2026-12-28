@@ -1,0 +1,326 @@
+//! WASAPI clients are created, polled and dropped on one MTA thread.
+use std::{
+    error::Error,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::SyncSender,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use wasapi::{
+    AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode,
+};
+
+use crate::engine::{Control, Mode};
+use rubato::{
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+};
+
+const RATE: usize = tinyasr::SAMPLE_RATE as usize;
+const STEP: usize = RATE / 10;
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[test]
+#[ignore = "requires Windows input and playback devices"]
+fn check_endpoint_formats() {
+    let _com = crate::input::Apartment::enter().unwrap();
+    // Negotiate shared mode only. Never start a stream or read audio in this test.
+    let mut errors = Vec::new();
+    for direction in [Direction::Capture, Direction::Render] {
+        let source = format!("{direction:?}");
+        match Track::open(direction) {
+            Ok(_) => eprintln!("{source} ready"),
+            Err(e) => errors.push(format!("{source}: {e:?}")),
+        }
+    }
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+pub struct Chunk {
+    pub mic: Vec<f32>,
+    pub output: Vec<f32>,
+    pub discontinuity: bool,
+}
+
+// Windows mixes each endpoint at its own channel count and sample rate.
+// Preserve filter history between packets and downsample before synchronizing.
+struct Converter {
+    resampler: SincFixedIn<f32>,
+    input: Vec<f32>,
+    output: Vec<Vec<f32>>,
+}
+
+impl Converter {
+    fn new(rate: usize) -> Result<Self> {
+        if !(8000..=384000).contains(&rate) {
+            return Err("Unsupported sample rate".into());
+        }
+        let params = SincInterpolationParameters {
+            sinc_len: 96,
+            f_cutoff: 0.92,
+            interpolation: SincInterpolationType::Linear,
+            oversampling_factor: 128,
+            window: WindowFunction::BlackmanHarris2,
+        };
+        let resampler = SincFixedIn::new(RATE as f64 / rate as f64, 1., params, rate / 100, 1)?;
+        let output = resampler.output_buffer_allocate(true);
+        Ok(Self {
+            resampler,
+            input: Vec::with_capacity(rate / 100),
+            output,
+        })
+    }
+    fn push(&mut self, value: f32, samples: &mut Vec<f32>) -> Result<()> {
+        self.input.push(value);
+        if self.input.len() == self.resampler.input_frames_next() {
+            let (_, n) = self.resampler.process_into_buffer(
+                std::slice::from_ref(&self.input),
+                &mut self.output,
+                None,
+            )?;
+            samples.extend(self.output[0][..n].iter().map(|s| s.clamp(-1., 1.)));
+            self.input.clear();
+        }
+        Ok(())
+    }
+    fn flush(&mut self, samples: &mut Vec<f32>) -> Result<()> {
+        let frames = self.resampler.input_frames_next() * 2 - self.input.len();
+        for _ in 0..frames {
+            self.push(0., samples)?;
+        }
+        self.resampler.reset();
+        Ok(())
+    }
+}
+
+#[test]
+fn resample_streams_to_the_same_clock() {
+    for rate in [44100, 48000, 96000] {
+        let mut converter = Converter::new(rate).unwrap();
+        let mut output = Vec::new();
+        for t in 0..rate {
+            let sample = (std::f32::consts::TAU * 440.0 * t as f32 / rate as f32).sin();
+            converter.push(sample, &mut output).unwrap();
+        }
+        assert!(output.len().abs_diff(RATE) < 64);
+        assert!(output[200..].iter().any(|x| *x > 0.85));
+    }
+}
+
+struct Track {
+    device: AudioClient,
+    input: AudioCaptureClient,
+    bytes: Vec<u8>,
+    samples: Vec<f32>,
+    channels: usize,
+    converter: Converter,
+    seen: bool,
+    gap: bool,
+}
+
+impl Track {
+    fn open(dir: Direction) -> Result<Self> {
+        let device = DeviceEnumerator::new()
+            .map_err(|e| format!("Audio service: {e}"))?
+            .get_default_device(dir)
+            .map_err(|e| format!("Default device: {e}"))?;
+        let mut client = device
+            .get_iaudioclient()
+            .map_err(|e| format!("Audio client: {e}"))?;
+        // A capture stream on a render endpoint is shared-mode loopback.
+        let format = client.get_mixformat()?;
+        let channels = format.get_nchannels() as usize;
+        if channels == 0
+            || format.get_bitspersample() != 32
+            || format.get_subformat()? != SampleType::Float
+            || format.get_blockalign() as usize != 4 * channels
+        {
+            return Err(
+                "Use a floating-point shared audio format in Windows Sound settings.".into(),
+            );
+        }
+        let converter = Converter::new(format.get_samplespersec() as usize)?;
+        let mode = StreamMode::PollingShared {
+            autoconvert: false,
+            buffer_duration_hns: 1_500_000,
+        };
+        client
+            .initialize_client(&format, Direction::Capture, mode, None)
+            .map_err(|e| format!("Audio format: {e}"))?;
+        let size = client
+            .get_buffer_size()
+            .map_err(|e| format!("Buffer: {e}"))? as usize;
+        let input = client
+            .get_audiocaptureclient()
+            .map_err(|e| format!("Audio access: {e}"))?;
+        Ok(Self {
+            device: client,
+            input,
+            bytes: vec![0; size * 4 * channels],
+            channels,
+            converter,
+            samples: Vec::with_capacity(STEP * 3),
+            seen: false,
+            gap: false,
+        })
+    }
+
+    fn poll(&mut self) -> Result<()> {
+        while self.input.get_next_packet_size()?.unwrap_or_default() > 0 {
+            let (count, info) = self.input.read_from_device(&mut self.bytes)?;
+            if count == 0 {
+                break;
+            }
+            self.gap |= self.seen && info.flags.data_discontinuity;
+            self.seen = true;
+            let bytes = &self.bytes[..count as usize * 4 * self.channels];
+            for frame in bytes.as_chunks::<4>().0.chunks_exact(self.channels) {
+                let mono = frame.iter().map(|b| f32::from_le_bytes(*b)).sum::<f32>()
+                    / self.channels as f32;
+                self.converter.push(
+                    if mono.is_finite() {
+                        mono.clamp(-1., 1.)
+                    } else {
+                        0.
+                    },
+                    &mut self.samples,
+                )?;
+            }
+            if self.samples.len() > RATE {
+                return Err("Audio device stopped keeping time.".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, frames: usize) -> Vec<f32> {
+        let mut data = self
+            .samples
+            .drain(..frames.min(self.samples.len()))
+            .collect::<Vec<_>>();
+        // Loopback can deliver no packets when nothing is playing.
+        data.resize(frames, 0.);
+        data
+    }
+}
+
+fn send(
+    tx: &SyncSender<Chunk>,
+    mic: &mut Option<Track>,
+    output: &mut Option<Track>,
+    frames: usize,
+) -> Result<()> {
+    let mut gap = false;
+    let mut take = |track: &mut Option<Track>| match track {
+        Some(t) => {
+            gap |= std::mem::take(&mut t.gap);
+            t.take(frames)
+        }
+        None => vec![],
+    };
+    let chunk = Chunk {
+        mic: take(mic),
+        output: take(output),
+        discontinuity: gap,
+    };
+    tx.try_send(chunk)
+        .map_err(|_| "Recognition fell behind. Capture stopped to avoid losing more audio.".into())
+}
+
+pub fn capture(
+    mode: Mode,
+    control: Arc<Control>,
+    tx: SyncSender<Chunk>,
+    ready: &AtomicBool,
+) -> std::result::Result<(), String> {
+    let run = || -> Result<()> {
+        let _com = crate::input::Apartment::enter()?;
+        let mut mic = mode
+            .uses_mic()
+            .then(|| Track::open(Direction::Capture))
+            .transpose()
+            .map_err(|e| format!("Mic unavailable. {e}"))?;
+        let mut output = mode
+            .is_meeting()
+            .then(|| Track::open(Direction::Render))
+            .transpose()
+            .map_err(|e| format!("Computer audio unavailable. {e}"))?;
+        if control.stopped() {
+            return Ok(());
+        }
+        let mut running = false;
+        let mut clock = Instant::now();
+        let mut sent = 0;
+        while !control.stopped() {
+            if mode.shortcut()
+                && !crate::input::down(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SPACE)
+            {
+                control.stop();
+                break;
+            }
+            let paused = control.paused();
+            if running && paused {
+                for t in mic.iter_mut().chain(&mut output) {
+                    t.device.stop_stream()?;
+                    t.poll()?;
+                    t.converter.flush(&mut t.samples)?;
+                    t.device.reset_stream()?;
+                    t.seen = false;
+                }
+                let frames = mic
+                    .iter()
+                    .chain(&output)
+                    .map(|t| t.samples.len())
+                    .max()
+                    .unwrap_or(0);
+                if frames > 0 {
+                    send(&tx, &mut mic, &mut output, frames)?;
+                }
+                running = false;
+            }
+            if paused {
+                thread::sleep(Duration::from_millis(15));
+                continue;
+            }
+            if !running {
+                for t in mic.iter_mut().chain(&mut output) {
+                    t.device.start_stream()?;
+                }
+                running = true;
+                clock = Instant::now();
+                sent = 0;
+                ready.store(true, Ordering::Release);
+            }
+            for t in mic.iter_mut().chain(&mut output) {
+                t.poll()?;
+            }
+            let elapsed = (clock.elapsed().as_secs_f64() * RATE as f64) as usize;
+            // Leave enough slack for WASAPI's shared-mode engine period.
+            while sent + STEP + RATE / 25 <= elapsed {
+                send(&tx, &mut mic, &mut output, STEP)?;
+                sent += STEP;
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        if running {
+            for t in mic.iter_mut().chain(&mut output) {
+                t.device.stop_stream()?;
+                t.poll()?;
+                t.converter.flush(&mut t.samples)?;
+            }
+            let frames = mic
+                .iter()
+                .chain(&output)
+                .map(|t| t.samples.len())
+                .max()
+                .unwrap_or(0);
+            if frames > 0 && !control.cancelled() {
+                send(&tx, &mut mic, &mut output, frames)?;
+            }
+        }
+        Ok(())
+    };
+    run().map_err(|e| e.to_string())
+}
