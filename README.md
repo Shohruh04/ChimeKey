@@ -4,6 +4,10 @@
 
 > **Windows preview** · Windows 11 x64 · The first public download hasn't been published yet. Check [Releases](https://github.com/Shohruh04/ChimeKey/releases) for future builds.
 
+![ChimeKey on Windows with the Dictation and Meeting tabs, language menu, keyboard shortcut, Start dictation button and transcript area](docs/chimekey.png)
+
+**Try one sentence.** Open a blank text box, hold <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd>, wait for the listening indicator and say “The meeting starts tomorrow at nine in the morning.” Release <kbd>Space</kbd> and review the draft.
+
 ## Choose how you want to write
 
 | | Dictation | Meeting |
@@ -18,25 +22,25 @@
 2. Click a text box in another app. Hold **Ctrl + Alt + Space** and wait for the listening indicator.
 3. Speak, then release **Space**. Review the text before sending your message.
 
-If ChimeKey can't verify the text box, your draft stays in the app. Use **Copy** to paste it yourself. You can also click **Start** in ChimeKey and **Stop** when you finish. Press **Esc** during recording to cancel.
+If ChimeKey can't verify the text box, your draft stays in the app. Use **Copy** to paste it yourself. You can also click **Start dictation** in ChimeKey and **Stop** when you finish. Press **Esc** during recording to cancel.
 
 ### Take notes during a call
 
 1. Join the call as usual and ask everyone for permission to transcribe it.
-2. Choose **Meeting**. Decide whether to include your microphone, then confirm that you want to start.
+2. Choose **Meeting**. Turn on **Include my mic** to capture your voice too. Click **Start meeting** and confirm.
 3. Use **Pause** and **Resume** as needed. Click **Stop** to finish. **Copy** the transcript or **Save** it as a plain text file.
 
 **System** includes everything playing through the default output, including other apps and notifications. **Mic** includes sound from your microphone, even if you mute yourself in the call app. These labels identify audio sources. They don't identify individual speakers. Headphones help prevent echoes.
 
 ## Languages and vocabulary
 
-Choose one spoken language per session. Add names and technical terms to **Vocabulary**, separated by commas, to help the recognizer. Available languages depend on the packs installed. Interface language and speech language are separate.
+Choose one spoken language per session using the globe menu. Open **Settings** (the gear) and enter names or technical terms in **Vocabulary**, separated by commas. The list lasts until you close ChimeKey. Available languages depend on the packs installed.
 
 ## Privacy and updates
 
 - Audio stays on your computer. ChimeKey does not save audio recordings or send speech to a transcription service.
 - Copy or save important text before a new session or before closing the app. There is no automatic transcript history in this preview.
-- **Check for updates** contacts GitHub. **Auto-update** is optional. It checks on launch and daily while the app is running. Installation waits for recording to finish. Reopen ChimeKey to use the new version.
+- In **Settings**, **Check for updates** contacts GitHub. **Auto-update** is optional. It checks on launch and daily while the app is running. Installation waits for recording to finish. Reopen ChimeKey to use the new version.
 - Updates require a signed release manifest and a matching download. Speech recognition works without update checks.
 
 ## What’s next?
