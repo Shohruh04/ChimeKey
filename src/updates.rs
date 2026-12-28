@@ -166,13 +166,43 @@ pub fn set_auto(enabled: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+impl crate::installation::Receipt {
+    pub fn record_update(&mut self, previous: &str, next: &str, digest: &str) {
+        if let Some(old) = self.files.insert("ChimeKey.exe".into(), digest.into()) {
+            self.files.insert(format!("ChimeKey.{previous}.bak"), old);
+        }
+        self.version = next.into();
+    }
+}
+
 pub fn install(r: &Release, bytes: &[u8]) -> Result<(), String> {
     if !r.verify(KEY, VERSION)? {
         return Err("Already up to date.".into());
     }
     r.check_bytes(bytes)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    replace(&exe, bytes).map_err(|e| format!("Update failed. Keep the previous copy. {e}"))
+    use crate::installation::{ARP, RECEIPT, Receipt};
+    use winreg::{
+        RegKey,
+        enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE},
+    };
+    let installed = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(ARP, KEY_READ | KEY_SET_VALUE)
+        .ok()
+        .and_then(|key| {
+            let data: String = key.get_value(RECEIPT).ok()?;
+            let receipt: Receipt = serde_json::from_str(&data).ok()?;
+            (receipt.location.join("ChimeKey.exe") == exe).then_some((key, receipt))
+        });
+    replace(&exe, bytes).map_err(|e| format!("Update failed. Keep the previous copy. {e}"))?;
+    if let Some((key, mut receipt)) = installed {
+        receipt.record_update(VERSION, &r.version, &r.sha256);
+        let json = serde_json::to_string(&receipt).map_err(|e| e.to_string())?;
+        key.set_value(RECEIPT, &json)
+            .and_then(|_| key.set_value("DisplayVersion", &r.version))
+            .map_err(|_| "Update installed. Run Setup to refresh Windows app details.")?;
+    }
+    Ok(())
 }
 
 // The running image can be renamed on Windows. Keep that image as a rollback

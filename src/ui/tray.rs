@@ -145,7 +145,7 @@ pub(super) fn build_menu(app: &App) -> HMENU {
             return m;
         }
         let open = IsWindowVisible(app.hwnd) != 0 && IsIconic(app.hwnd) == 0;
-        let idle = app.active.is_none();
+        let idle = app.active.is_none() && !app.awaiting_permission;
         let can_start = idle && !app.choices.is_empty();
         let sep = || {
             AppendMenuW(m, MF_SEPARATOR, 0, null());
@@ -214,12 +214,18 @@ pub(super) fn build_menu(app: &App) -> HMENU {
         }
         sep();
         item(m, SETTINGS, "Settings and vocabulary…", idle, false);
-        item(m, STARTUP, "Start with Windows", true, enabled());
+        item(
+            m,
+            STARTUP,
+            "Start with Windows",
+            !app.awaiting_permission,
+            enabled(),
+        );
         item(
             m,
             AUTO,
             "Auto-update",
-            app.update_task.is_none(),
+            !app.awaiting_permission && app.update_task.is_none(),
             updates::auto_enabled(),
         );
         item(
@@ -276,6 +282,12 @@ pub fn menu(hwnd: HWND) {
 }
 
 fn dispatch(app: &mut App, pick: usize) {
+    if app.awaiting_permission {
+        if pick == WINDOW {
+            show(app.hwnd);
+        }
+        return;
+    }
     let idle = app.active.is_none();
     let can_start = idle && !app.choices.is_empty();
     unsafe {
@@ -289,7 +301,7 @@ fn dispatch(app: &mut App, pick: usize) {
                 show(app.hwnd);
             }
             QUIT if idle => {
-                DestroyWindow(app.hwnd);
+                DestroyWindow(app.session);
             }
             DICTATE | MEETING if can_start => {
                 show(app.hwnd);
@@ -298,12 +310,6 @@ fn dispatch(app: &mut App, pick: usize) {
             }
             STARTUP => app.toggle_startup(!enabled()),
             AUTO if app.update_task.is_none() => {
-                send(
-                    ctrl(app.hwnd, AUTO),
-                    BM_SETCHECK,
-                    (!updates::auto_enabled()) as usize,
-                    0,
-                );
                 app.action(AUTO);
             }
             SETTINGS | CHECK | ABOUT | SAVE | IMPORT if idle => {

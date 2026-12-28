@@ -6,4 +6,6 @@ A combined build with TinyASR must be distributed under compatible GPL terms, wi
 
 [Silero VAD](https://github.com/snakers4/silero-vad) provides voice activity detection under the [MIT license](https://github.com/snakers4/silero-vad/blob/master/LICENSE). Versions of the remaining Rust libraries are pinned in [Cargo.lock](https://github.com/Shohruh04/ChimeKey/blob/main/Cargo.lock). Windows fonts and operating-system libraries are used from the local Windows installation.
 
+[GPUI](https://github.com/zed-industries/gpui) and its Windows renderer power the desktop interface. Copyright 2022–2025 Zed Industries, Inc. The uninstaller uses [self-replace](https://crates.io/crates/self-replace) by Armin Ronacher. These components use the [Apache License 2.0](licenses/Apache-2.0.txt).
+
 ChimeKey is an independent project. It is not affiliated with Wispr Flow.

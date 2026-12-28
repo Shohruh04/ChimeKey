@@ -11,6 +11,7 @@ use std::{
 };
 use wasapi::{
     AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode,
+    WasapiError, WaveFormat,
 };
 
 use crate::engine::{Control, Mode};
@@ -130,25 +131,44 @@ impl Track {
             .get_iaudioclient()
             .map_err(|e| format!("Audio client: {e}"))?;
         // A capture stream on a render endpoint is shared-mode loopback.
-        let format = client.get_mixformat()?;
-        let channels = format.get_nchannels() as usize;
-        if channels == 0
-            || format.get_bitspersample() != 32
-            || format.get_subformat()? != SampleType::Float
-            || format.get_blockalign() as usize != 4 * channels
-        {
-            return Err(
-                "Use a floating-point shared audio format in Windows Sound settings.".into(),
-            );
-        }
-        let converter = Converter::new(format.get_samplespersec() as usize)?;
+        let mut format = client.get_mixformat()?;
+        let native = format.get_nchannels() > 0
+            && format.get_bitspersample() == 32
+            && format.get_subformat().ok() == Some(SampleType::Float)
+            && format.get_blockalign() as usize == 4 * format.get_nchannels() as usize;
         let mode = StreamMode::PollingShared {
             autoconvert: false,
             buffer_duration_hns: 1_500_000,
         };
-        client
-            .initialize_client(&format, Direction::Capture, mode, None)
-            .map_err(|e| format!("Audio format: {e}"))?;
+        let convert = if native {
+            match client.initialize_client(&format, Direction::Capture, mode, None) {
+                Ok(()) => false,
+                Err(WasapiError::Windows(e)) if retry_format(e.code().0 as u32) => true,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            true
+        };
+        if convert {
+            // Some drivers reject their advertised mix. Ask the Windows shared
+            // engine to convert on the same endpoint. Never retry access denial.
+            client = device.get_iaudioclient()?;
+            let count = if dir == Direction::Capture { 1 } else { 2 };
+            format = WaveFormat::new(32, 32, SampleType::Float, RATE, count, None);
+            client
+                .initialize_client(
+                    &format,
+                    Direction::Capture,
+                    StreamMode::PollingShared {
+                        autoconvert: true,
+                        buffer_duration_hns: 0,
+                    },
+                    None,
+                )
+                .map_err(|e| format!("Audio format: {e}"))?;
+        }
+        let channels = format.get_nchannels() as usize;
+        let converter = Converter::new(format.get_samplespersec() as usize)?;
         let size = client
             .get_buffer_size()
             .map_err(|e| format!("Buffer: {e}"))? as usize;
@@ -229,11 +249,23 @@ fn send(
         .map_err(|_| "Recognition fell behind. Capture stopped to avoid losing more audio.".into())
 }
 
+fn retry_format(code: u32) -> bool {
+    matches!(code, 0x80070057 | 0x88890008)
+}
+
+#[test]
+fn format_retry_never_retries_denial() {
+    assert!(retry_format(0x80070057));
+    assert!(retry_format(0x88890008));
+    assert!(!retry_format(0x80070005));
+    assert!(!retry_format(0x88890004));
+}
+
 fn unavailable(source: &str, error: Box<dyn Error>) -> String {
     let details = error.to_string();
     if details.contains("0x80070057") {
-        format!("{source} unavailable (0x80070057). Check Windows Sound or import a WAV.")
-    } else if details.contains("0x80070005") {
+        format!("{source} unavailable (0x80070057). Windows could not open the audio stream.")
+    } else if source == "Mic" && details.contains("0x80070005") {
         format!("{source} access denied. Check Windows microphone privacy settings.")
     } else {
         format!("{source} unavailable. {details}")

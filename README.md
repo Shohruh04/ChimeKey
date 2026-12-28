@@ -2,13 +2,27 @@
 
 # ChimeKey
 
-**Turn your voice into text on Windows.** Dictate a message, draft an email or take notes during a call. ChimeKey processes speech on your PC with [TinyASR](https://github.com/dkaraush/tinyasr). It runs offline on your CPU once your language pack is installed. No account, separate GPU or CUDA installation is required.
+**Turn your voice into text on Windows.** Dictate a message, draft an email or take notes during a call. ChimeKey processes speech offline on your CPU with [TinyASR](https://github.com/dkaraush/tinyasr). The dark [GPUI](https://gpui.rs/) interface uses DirectX 11. You don't need an account or CUDA.
 
 > **Windows preview** · Windows 11 x64 · The first public download hasn't been published yet. Check [Releases](https://github.com/Shohruh04/ChimeKey/releases) for future builds.
 
 ![ChimeKey on Windows with the Dictation and Meeting tabs, language menu, keyboard shortcut, Start dictation button and transcript area](docs/chimekey.png)
 
 **Try one sentence.** Open a blank text box, hold <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd>, wait for the listening indicator and say “The meeting starts tomorrow at nine in the morning.” Release <kbd>Space</kbd> and review the draft.
+
+## Install on Windows
+
+1. Open **ChimeKey-Setup.exe** from your local build. Setup installs for your Windows account and includes the offline speech packs. The default local build has no Windows publisher signature.
+2. Pick a writable folder and select **Choose…** to change languages. Keep at least one speech pack selected.
+3. Choose your shortcuts and whether to **Start with Windows**. Select **Install**, then **Open ChimeKey**.
+
+![ChimeKey Setup with a folder picker, offline languages and three optional Windows shortcuts and startup controls](docs/setup.png)
+
+**Already using ChimeKey?** Save your draft and select **Quit ChimeKey** from the tray. Reopen Setup to update, restore missing files or change speech packs. Setup recognizes the original 0.1.0 preview in its default folder. If your files differ, keep a copy and use an empty folder.
+
+**To remove ChimeKey**, go to **Windows Settings → Apps → Installed apps → ChimeKey → Uninstall**. Review the [removal screen](docs/uninstall.png) and choose whether to clear your auto-update preference. Saved transcripts, edited files and unrelated files stay in place.
+
+**Portable ZIP** users can extract the entire archive and open **ChimeKey.exe** next to the **models** folder. To remove that copy, turn off **Start with Windows**, quit from the tray and remove its extracted files.
 
 ## Keep ChimeKey a click away
 
@@ -44,7 +58,11 @@ If ChimeKey can't verify the text box, your draft stays in the app. Use **Copy**
 
 Choose the spoken language, select **Import WAV** and open a mono or stereo WAV file (PCM or 32-bit float, up to four hours). The transcript appears in ChimeKey. Import keeps the microphone off and leaves the original file untouched.
 
-If the app reports **0x80070057** while opening a live source, check the default devices in **Windows Settings → System → Sound**. The preview has encountered this error on Windows with both microphone capture and system audio. **Import WAV** works independently of these devices.
+### If the microphone won't open
+
+ChimeKey checks microphone access when you start dictation or include your mic in a meeting. It requests permission when Windows offers a prompt. For desktop apps, Windows may require you to open **Mic privacy** and turn on **Microphone access** and **Let desktop apps access your microphone**. Start again when you're ready. ChimeKey never changes these settings for you.
+
+If you see **0x80070057**, Windows couldn't open the audio stream. Select **Sound settings**, choose your input and test it in Windows. For a meeting, check your default output too. If the device works there, review [Windows microphone access](https://support.microsoft.com/en-gb/windows/privacy/turn-on-app-permissions-for-your-microphone-in-windows) and ask your administrator to check your security software's audio recording rules for **ChimeKey.exe**. Keep protection on. Return to ChimeKey and select **Try again**. **Import WAV** works independently of live audio.
 
 ## Languages and vocabulary
 
@@ -66,7 +84,9 @@ Use Windows 11 x64 with PowerShell 7.2 or later, stable Rust for MSVC, the Visua
 .\scripts\Build.ps1 -Test -Package
 ```
 
-Extract `dist\ChimeKey-Windows-x64.zip` into a folder you plan to keep. Run **ChimeKey.exe** with its **models** folder beside it. Use [the model list](https://github.com/Shohruh04/ChimeKey/blob/main/scripts/models.json) to choose different pack IDs before building. The download script checks each file before replacing an existing pack.
+The **dist** folder contains **ChimeKey-Setup.exe**, **ChimeKey-Windows-x64.zip** and SHA-256 checksums. Use [the model list](https://github.com/Shohruh04/ChimeKey/blob/main/scripts/models.json) to choose different pack IDs before building. The download script checks each file before replacing an existing pack.
+
+Add `-Preview` to regenerate screenshots with the Windows GPUI renderer. The installer tests use temporary folders and a private registry file. They never install a startup entry in your Windows account. Publishers can pass `-CertificateThumbprint` for a valid code-signing certificate in the current user's Windows certificate store. Windows signing is separate from the app's signed update manifest.
 
 ## What’s next?
 

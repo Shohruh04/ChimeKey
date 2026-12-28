@@ -2,6 +2,7 @@
 mod capture;
 mod engine;
 mod input;
+mod installation;
 mod speech;
 
 mod ui;

@@ -1,610 +1,550 @@
+//! The view only reads session state and posts commands back to the controller.
+use super::kit::*;
 use super::*;
-#[cfg(test)]
-mod preview;
+use gpui::{Context, Div, FontWeight, Render, Window, prelude::*, rgb};
+use std::rc::Rc;
 
-const fn rgb(hex: u32) -> u32 {
-    ((hex & 255) << 16) | (hex & 0xff00) | (hex >> 16)
+pub struct Screen {
+    motion: Motion,
+    opened: Instant,
 }
-pub const INK: u32 = rgb(0x10254c);
-pub const PAGE: u32 = rgb(0xf3f7fe);
-const MUTED: u32 = rgb(0x4d6181);
-const LINE: u32 = rgb(0xdce3ee);
-const BLUE: u32 = rgb(0x2156dc);
-const TEAL: u32 = rgb(0x155aca);
-const WHITE: u32 = rgb(0xffffff);
-const RED: u32 = rgb(0xb73545);
-
-pub struct Fonts {
-    pub body: HFONT,
-    lead: HFONT,
-    small: HFONT,
-    title: HFONT,
-    pub edit: HFONT,
-    heading: HFONT,
-    italic: HFONT,
-    icon: HFONT,
-}
-impl Fonts {
-    pub fn new(s: Scale) -> Self {
-        let font = |size, weight| unsafe {
-            CreateFontW(
-                -s.px(size),
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                0,
-                0,
-                CLEARTYPE_QUALITY as u32,
-                0,
-                w!("Segoe UI"),
-            )
-        };
-        let serif = |italic| unsafe {
-            CreateFontW(
-                -s.px(45),
-                0,
-                0,
-                0,
-                400,
-                italic,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                0,
-                0,
-                CLEARTYPE_QUALITY as u32,
-                0,
-                w!("Georgia"),
-            )
-        };
+impl Screen {
+    pub fn new() -> Self {
         Self {
-            heading: serif(0),
-            italic: serif(1),
-            icon: unsafe {
-                CreateFontW(
-                    -s.px(17),
-                    0,
-                    0,
-                    0,
-                    400,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET as u32,
-                    0,
-                    0,
-                    CLEARTYPE_QUALITY as u32,
-                    0,
-                    w!("Segoe Fluent Icons"),
+            motion: Motion::new(),
+            opened: Instant::now(),
+        }
+    }
+    fn page(&self, app: &App, win: &Window) -> Div {
+        let session = app.session;
+        let ui = Kit::new(
+            win,
+            &self.motion,
+            [WIDTH as f32, HEIGHT as f32],
+            Rc::new(move |id, _, _| unsafe {
+                PostMessageW(session, WM_COMMAND, id, 0);
+            }),
+        );
+        let idle = app.active.is_none() && !app.awaiting_permission;
+        let home = !app.settings && !app.about;
+        let language = app
+            .choices
+            .get(app.selected)
+            .map_or("No packs", |p| p.name.as_str());
+        let slide = self
+            .motion
+            .value(1, if app.meeting { 1. } else { 0. }, 220., win);
+        let selection = self.motion.value(2, if home { 1. } else { 0. }, 145., win);
+        let mut page = ui
+            .root()
+            .child(ui.brand(36., 21.))
+            .child(
+                ui.area([268., 21., 272., 46.])
+                    .bg(rgb(TRACK))
+                    .rounded_full(),
+            )
+            .child(
+                ui.area([272. + slide * 133., 25., 131., 38.])
+                    .bg(rgb(0x26434e))
+                    .rounded_full()
+                    .opacity(selection),
+            )
+            .child(ui.button(
+                DICTATE,
+                [272., 25., 131., 38.],
+                "\u{e720}",
+                "Dictation",
+                Style::Tab(home && !app.meeting),
+                idle,
+            ))
+            .child(ui.button(
+                MEETING,
+                [405., 25., 131., 38.],
+                "\u{e716}",
+                "Meeting",
+                Style::Tab(home && app.meeting),
+                idle,
+            ))
+            .child(
+                ui.button(
+                    LANGUAGE,
+                    [579., 22., 170., 44.],
+                    "\u{e774}",
+                    language,
+                    Style::Neutral,
+                    idle && !app.choices.is_empty(),
                 )
-            },
-            body: font(15, 400),
-            lead: font(15, 600),
-            small: font(13, 500),
-            title: font(24, 650),
-            edit: font(18, 400),
-        }
-    }
-}
-impl Drop for Fonts {
-    fn drop(&mut self) {
-        for f in [
-            self.body,
-            self.lead,
-            self.small,
-            self.title,
-            self.edit,
-            self.heading,
-            self.italic,
-            self.icon,
-        ] {
-            unsafe {
-                DeleteObject(f);
-            }
-        }
-    }
-}
-
-struct Canvas {
-    dc: HDC,
-    s: Scale,
-}
-impl Canvas {
-    fn panel(&self, rect: RECT, radius: i32, color: u32) {
-        shapes::panel(self.dc, rect, self.s.px(radius), color);
-    }
-
-    fn text(&self, rect: RECT, title: &str, font: HFONT, color: u32, alignment: u32) {
-        let mut area = rect;
-        unsafe {
-            let old = SelectObject(self.dc, font);
-            SetBkMode(self.dc, TRANSPARENT as i32);
-            SetTextColor(self.dc, color);
-            DrawTextW(
-                self.dc,
-                wide(title).as_ptr(),
-                -1,
-                &mut area,
-                DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | alignment,
-            );
-            SelectObject(self.dc, old);
-        }
-    }
-
-    fn meter(&self, x: i32, y: i32, level: f32) {
-        for i in 0..10 {
-            let color = if (i as f32) < level.sqrt() * 10.0 {
-                TEAL
-            } else {
-                LINE
-            };
-            self.panel(self.s.rect(x + i * 5, y, 3, 13), 1, color);
-        }
-    }
-}
-
-const TRACK: u32 = rgb(0xe3ebfb);
-const LIGHT: u32 = rgb(0x536989);
-
-fn blend(a: u32, b: u32, t: f32) -> u32 {
-    let channel = |shift: u32| {
-        let from = ((a >> shift) & 255) as f32;
-        let to = ((b >> shift) & 255) as f32;
-        ((from + (to - from) * t).round() as u32) << shift
-    };
-    channel(0) | channel(8) | channel(16)
-}
-
-pub fn button(info: &DRAWITEMSTRUCT, scale: Scale, active: bool) {
-    unsafe {
-        let r = info.rcItem;
-        let w = r.right - r.left;
-        let h = r.bottom - r.top;
-        let dc = CreateCompatibleDC(info.hDC);
-        let bmp = CreateCompatibleBitmap(info.hDC, w, h);
-        let old = SelectObject(dc, bmp);
-        paint_button(dc, info, scale, active, motion::amount(info.hwndItem));
-        BitBlt(info.hDC, r.left, r.top, w, h, dc, 0, 0, SRCCOPY);
-        SelectObject(dc, old);
-        DeleteObject(bmp);
-        DeleteDC(dc);
-    }
-}
-
-fn paint_button(dc: HDC, info: &DRAWITEMSTRUCT, scale: Scale, active: bool, hover: f32) {
-    let view = Canvas { dc, s: scale };
-    let id = info.CtlID as usize;
-    let caption = window_text(info.hwndItem);
-    let pressed = info.itemState & ODS_SELECTED != 0;
-    let disabled = info.itemState & ODS_DISABLED != 0;
-    let focused = info.itemState & ODS_FOCUS != 0 && motion::focus_visible();
-    let base = match id {
-        DICTATE | MEETING => TRACK,
-        IMPORT | COPY | SAVE | CHECK => WHITE,
-        _ => PAGE,
-    };
-    let (mut fill, mut color) = match id {
-        RECORD if caption.starts_with("Stop") || caption.starts_with("Cancel") => (RED, WHITE),
-        RECORD => (BLUE, WHITE),
-        PAUSE | CHECK => (TRACK, INK),
-        SETTINGS if active => (INK, WHITE),
-        DICTATE | MEETING if active => (WHITE, INK),
-        LANGUAGE | SETTINGS => (WHITE, INK),
-        _ => (base, LIGHT),
-    };
-    if disabled && !active {
-        color = rgb(0x8998b0);
-        if id == RECORD {
-            fill = TRACK;
-        }
-    } else if pressed {
-        fill = INK;
-        color = WHITE;
-    }
-    if !disabled && !pressed {
-        let destination = if fill == BLUE {
-            rgb(0x1340b9)
-        } else if fill == RED {
-            rgb(0x982237)
-        } else if fill == INK {
-            BLUE
-        } else if active {
-            rgb(0xf4f8ff)
+                .pr(ui.p(14.)),
+            )
+            .child(
+                ui.icon([717., 25., 21., 38.], "\u{e70d}", MUTED)
+                    .text_size(ui.p(12.)),
+            )
+            .child(
+                ui.button(
+                    SETTINGS,
+                    [764., 22., 44., 44.],
+                    "\u{e713}",
+                    "",
+                    Style::Neutral,
+                    idle,
+                )
+                .when(app.settings && !app.about, |d| {
+                    d.bg(rgb(0x294554)).text_color(rgb(MINT))
+                }),
+            )
+            .child(ui.area([36., 87., 772., 1.]).bg(rgb(LINE)))
+            .child(ui.panel([36., 210., 772., 314.]));
+        page = if app.about {
+            about(page, &ui)
+        } else if app.settings {
+            settings(page, &ui, app)
         } else {
-            rgb(0xd3e2fe)
+            self.workspace(page, &ui, app)
         };
-        fill = blend(fill, destination, hover);
-        if color != WHITE {
-            color = blend(color, BLUE, hover);
-        }
-    }
-    let r = info.rcItem;
-    if matches!(id, DICTATE | MEETING) {
-        view.panel(r, 0, PAGE);
-        let x = if id == DICTATE { -4 } else { -139 };
-        view.panel(scale.rect(x, -4, 272, 46), 23, TRACK);
-    } else {
-        view.panel(r, 0, base);
-    }
-    let edge = if focused {
-        2
-    } else if matches!(id, LANGUAGE | SETTINGS) {
-        1
-    } else {
-        0
-    };
-    if edge > 0 {
-        view.panel(
-            r,
-            22,
-            if focused {
-                BLUE
-            } else {
-                blend(LINE, rgb(0x99b5ee), hover)
-            },
-        );
-    }
-    let pad = scale.px(edge);
-    let mut inner = RECT {
-        left: r.left + pad,
-        top: r.top + pad,
-        right: r.right - pad,
-        bottom: r.bottom - pad,
-    };
-    view.panel(inner, 22 - edge, fill);
-    let icon = match id {
-        SETTINGS => "\u{e713}",
-        DICTATE => "\u{e720}",
-        MEETING => "\u{e716}",
-        IMPORT => "\u{e8e5}",
-        COPY => "\u{e8c8}",
-        SAVE => "\u{e74e}",
-        ABOUT => "\u{e946}",
-        RECORD if caption.starts_with("Stop") || caption.starts_with("Cancel") => "\u{e71a}",
-        RECORD if caption.ends_with("meeting") => "\u{e768}",
-        RECORD => "\u{e720}",
-        LANGUAGE => "\u{e774}",
-        _ => "",
-    };
-    let selected = unsafe { SendMessageW(info.hwndItem, WM_GETFONT, 0, 0) as HFONT };
-    let glyph_font = unsafe {
-        CreateFontW(
-            -scale.px(if id == SETTINGS { 20 } else { 16 }),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            w!("Segoe Fluent Icons"),
-        )
-    };
-    if id == SETTINGS {
-        view.text(r, icon, glyph_font, color, DT_CENTER);
-    } else {
-        if !icon.is_empty() {
-            let left = scale.px(match id {
-                RECORD => 20,
-                LANGUAGE => 14,
-                DICTATE | MEETING => 16,
-                _ => 8,
-            });
-            view.text(
-                RECT {
-                    left,
-                    right: left + scale.px(20),
-                    ..r
-                },
-                icon,
-                glyph_font,
-                color,
-                DT_CENTER,
-            );
-            inner.left += scale.px(22);
-        }
-        if id == LANGUAGE {
-            inner.left = scale.px(42);
-            inner.right -= scale.px(31);
-            view.text(
-                RECT {
-                    left: inner.right,
-                    right: r.right - scale.px(9),
-                    ..r
-                },
-                "\u{e70d}",
-                glyph_font,
-                MUTED,
-                DT_CENTER,
-            );
-        }
-        view.text(
-            inner,
-            &caption,
-            selected,
-            color,
-            if id == LANGUAGE { DT_LEFT } else { DT_CENTER },
-        );
-    }
-    unsafe {
-        DeleteObject(glyph_font);
-    }
-}
-
-impl Canvas {
-    fn wave(&self, y: i32, level: f32, live: bool) {
-        for i in -44i32..=44 {
-            let x = i as f32;
-            let lobe = |center: f32, width: f32| (-((x - center) / width).powi(2)).exp();
-            let envelope = 0.9 * lobe(-17., 6.)
-                + 0.62 * lobe(14., 8.)
-                + 0.48 * lobe(-3., 4.)
-                + 0.26 * lobe(29., 5.);
-            let shape = (0.32 + 0.68 * (x * 1.43 + 0.6).sin().abs()) * envelope;
-            let height = if live {
-                4. + shape * 72. * level.sqrt()
-            } else {
-                4. + shape * 67.
-            };
-            let mix = ((x.abs() / 44.).powf(1.45) * 195.) as u32;
-            let color = rgb(((30 + mix) << 16) | ((82 + mix * 3 / 4) << 8) | 231);
-            self.panel(
-                self.s.rect(
-                    WIDTH / 2 + i * 6 - 2,
-                    y - (height as i32) / 2,
-                    4,
-                    height as i32,
-                ),
-                2,
-                color,
-            );
-        }
-    }
-    fn title(&self, first: &str, second: &str, f: &Fonts) {
-        self.text(self.s.rect(37, 98, 435, 65), first, f.heading, INK, DT_LEFT);
-        let mut size = SIZE::default();
-        unsafe {
-            let old = SelectObject(self.dc, f.heading);
-            GetTextExtentPoint32W(
-                self.dc,
-                wide(first).as_ptr(),
-                first.encode_utf16().count() as i32,
-                &mut size,
-            );
-            SelectObject(self.dc, old);
-        }
-        let mut r = self.s.rect(46, 98, 420, 65);
-        r.left += size.cx;
-        self.text(r, second, f.italic, BLUE, DT_LEFT);
-    }
-}
-
-fn draw(app: &App, dc: HDC) {
-    let s = app.scale;
-    let f = &app.fonts;
-    let c = Canvas { dc, s };
-    let rect = |x, y, w, h| s.rect(x, y, w, h);
-    let label =
-        |x, y, w, h, t: &str, font, color| c.text(rect(x, y, w, h), t, font, color, DT_LEFT);
-    c.panel(rect(0, 0, WIDTH, HEIGHT), 0, PAGE);
-    let size = s.px(48);
-    unsafe {
-        let logo = LoadImageW(
-            GetModuleHandleW(null()),
-            std::ptr::without_provenance(1),
-            IMAGE_ICON,
-            size,
-            size,
-            LR_SHARED,
-        );
-        DrawIconEx(
-            dc,
-            s.px(34),
-            s.px(20),
-            logo,
-            size,
-            size,
-            0,
-            null_mut(),
-            DI_NORMAL,
-        );
-    }
-    label(90, 22, 170, 42, "ChimeKey", f.title, INK);
-    c.panel(rect(268, 21, 272, 46), 23, TRACK);
-    c.panel(rect(36, 87, 772, 1), 0, LINE);
-    c.panel(rect(37, 213, 770, 315), 20, rgb(0xe9effb));
-    c.panel(rect(36, 210, 772, 315), 20, LINE);
-    c.panel(rect(37, 211, 770, 313), 19, WHITE);
-    if app.settings {
-        c.title("Your", "settings", f);
-        label(
-            39,
-            166,
-            742,
-            25,
-            "Choose Dictation or Meeting above to return to your transcript.",
-            f.body,
-            MUTED,
-        );
-        label(62, 232, 260, 25, "Vocabulary", f.lead, INK);
-        label(
-            62,
-            258,
-            698,
-            24,
-            "Separate names or technical terms with commas. This list lasts until you quit.",
-            f.body,
-            MUTED,
-        );
-        c.panel(rect(62, 287, 718, 48), 10, LINE);
-        c.panel(rect(63, 288, 716, 46), 9, WHITE);
-        c.panel(rect(62, 356, 718, 1), 0, LINE);
-        label(
-            62,
-            373,
-            685,
-            28,
-            &format!("ChimeKey   v{}", updates::VERSION),
-            f.lead,
-            INK,
-        );
-        label(
-            62,
-            459,
-            501,
-            28,
-            "Startup opens the tray icon. Recording stays off.",
-            f.body,
-            MUTED,
-        );
-    } else {
-        let paused = app.active.as_ref().is_some_and(|a| a.control.paused());
-        if app.meeting {
-            c.title("Meeting", "notes", f);
-            let line = match &app.active {
-                None => "All computer audio. Ask everyone before you start.",
-                Some(rec) if rec.mode.uses_mic() => {
-                    "Computer audio and mic, even if muted in the call."
-                }
-                _ => "Computer audio only. Your microphone is off.",
-            };
-            label(39, 166, 477, 26, line, f.body, MUTED);
-        } else if app.importing() {
-            c.title("Audio", "file", f);
-            label(
-                39,
-                166,
-                504,
-                26,
-                "Reading a WAV file. Your microphone is off.",
-                f.body,
-                MUTED,
-            );
+        let sound = home && app.sound_error.is_some() && idle;
+        let status = if sound && app.status.contains("0x80070057") {
+            "Windows audio error (0x80070057)."
+        } else if sound && app.status.starts_with("Mic access denied") {
+            "Microphone access is off."
         } else {
-            c.title("Voice", "typing", f);
-            if app.hotkey {
-                label(39, 165, 42, 27, "Hold", f.body, MUTED);
-                for (x, w, key) in [(81, 44, "Ctrl"), (132, 40, "Alt"), (179, 65, "Space")] {
-                    c.panel(rect(x, 165, w, 27), 6, rgb(0xd4def1));
-                    c.panel(rect(x + 1, 166, w - 2, 24), 5, WHITE);
-                    c.text(rect(x, 164, w, 27), key, f.small, INK, DT_CENTER);
-                }
-                label(
-                    253,
-                    165,
-                    356,
-                    27,
-                    "to dictate into a text field.",
-                    f.body,
+            &app.status
+        };
+        let microphone = sound && app.sound_error == Some(true);
+        page = page
+            .child(ui.icon(
+                [36., 540., 24., 40.],
+                if app.error { "\u{e7ba}" } else { "\u{e72e}" },
+                if app.error { RED } else { MINT },
+            ))
+            .child(
+                ui.label(
+                    [
+                        68.,
+                        540.,
+                        if microphone {
+                            313.
+                        } else if sound {
+                            458.
+                        } else {
+                            624.
+                        },
+                        40.,
+                    ],
+                    status.to_owned(),
+                    14.,
+                    if app.error { RED } else { MUTED },
+                    NORMAL,
+                )
+                .overflow_hidden()
+                .text_ellipsis(),
+            )
+            .child(ui.button(
+                ABOUT,
+                [707., 540., 101., 40.],
+                "\u{e946}",
+                if app.about { "Back" } else { "About" },
+                Style::Tab(app.about),
+                idle,
+            ));
+        if sound {
+            page = page.child(ui.button(
+                SOUND,
+                [536., 540., 164., 40.],
+                "\u{e767}",
+                "Sound settings",
+                Style::Neutral,
+                true,
+            ));
+        }
+        if microphone {
+            page = page.child(ui.button(
+                PRIVACY,
+                [387., 540., 142., 40.],
+                "\u{e72e}",
+                "Mic privacy",
+                Style::Neutral,
+                true,
+            ));
+        }
+        page
+    }
+    fn workspace(&self, mut page: Div, ui: &Kit, app: &App) -> Div {
+        let idle = app.active.is_none();
+        let can_start = !app.choices.is_empty() && !app.awaiting_permission;
+        let stopped = app.active.as_ref().is_some_and(|r| r.control.stopped());
+        let paused = app.active.as_ref().is_some_and(|r| r.control.paused());
+        let importing = app.importing();
+        let (action, glyph) = if app.awaiting_permission {
+            ("Waiting…", "\u{e72e}")
+        } else if importing {
+            ("Cancel import", "\u{e71a}")
+        } else if !idle {
+            ("Stop", "\u{e71a}")
+        } else if app.sound_error.is_some() {
+            ("Try again", "\u{e72c}")
+        } else if app.meeting {
+            ("Start meeting", "\u{e768}")
+        } else {
+            ("Start dictation", "\u{e720}")
+        };
+        let hover = self.motion.amount(RECORD, ui.win);
+        page = page.child(ui.button(
+            RECORD,
+            [634., 126., 174., 52.],
+            glyph,
+            action,
+            if idle { Style::Main } else { Style::Danger },
+            can_start && !stopped,
+        ));
+        if app.meeting {
+            page = page
+                .child(ui.title(97., "Meeting", "notes", MINT))
+                .child(ui.label(
+                    [38., 158., 454., 35.],
+                    "Capture computer audio with everyone’s permission.",
+                    14.,
                     MUTED,
-                );
+                    NORMAL,
+                ));
+            if idle {
+                page = page.child(ui.toggle(
+                    MIC,
+                    [453., 132., 174., 40.],
+                    "Include my mic",
+                    app.include_mic,
+                    true,
+                ));
             } else {
-                label(
-                    39,
-                    165,
-                    510,
-                    27,
+                page = page.child(ui.button(
+                    PAUSE,
+                    [503., 128., 116., 48.],
+                    if paused { "\u{e768}" } else { "\u{e769}" },
+                    if paused { "Resume" } else { "Pause" },
+                    Style::Neutral,
+                    !stopped,
+                ));
+            }
+        } else {
+            page = page.child(ui.title(97., "Voice", "typing", MINT));
+            if app.hotkey {
+                page = page
+                    .child(ui.label([38., 158., 45., 35.], "Hold", 14., MUTED, NORMAL))
+                    .child(ui.label(
+                        [254., 158., 340., 35.],
+                        "to dictate into a text field.",
+                        14.,
+                        MUTED,
+                        NORMAL,
+                    ));
+                for (x, w, title) in [(81., 44., "Ctrl"), (132., 40., "Alt"), (179., 64., "Space")]
+                {
+                    page = page.child(
+                        ui.label([x, 162., w, 26.], title, 13., INK, NORMAL)
+                            .justify_center()
+                            .bg(rgb(PANEL))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .rounded(ui.p(6.)),
+                    );
+                }
+            } else {
+                page = page.child(ui.label(
+                    [38., 158., 520., 35.],
                     "Click Start dictation to write here.",
-                    f.body,
+                    14.,
                     MUTED,
+                    NORMAL,
+                ));
+            }
+        }
+        let can_export = idle && app.has_text();
+        page = page
+            .child(ui.label([60., 225., 112., 43.], "Transcript", 16., INK, BOLD))
+            .child(ui.label(
+                [172., 225., 96., 43.],
+                timestamp(app.seconds),
+                14.,
+                MUTED,
+                NORMAL,
+            ))
+            .child(ui.button(
+                COPY,
+                [601., 227., 92., 40.],
+                "\u{e8c8}",
+                "Copy",
+                Style::Quiet,
+                can_export,
+            ))
+            .child(ui.button(
+                SAVE,
+                [696., 227., 91., 40.],
+                "\u{e74e}",
+                "Save",
+                Style::Quiet,
+                can_export,
+            ))
+            .child(ui.area([60., 280., 724., 1.]).bg(rgb(LINE)));
+        if idle {
+            page = page.child(ui.button(
+                IMPORT,
+                [452., 227., 145., 40.],
+                "\u{e8e5}",
+                "Import WAV",
+                Style::Quiet,
+                can_start,
+            ));
+        }
+        if app.has_text() {
+            let text = ui
+                .area([61., 299., 722., 201.])
+                .id("draft")
+                .overflow_y_scroll()
+                .track_scroll(&app.scroll)
+                .text_size(ui.p(17.))
+                .line_height(ui.p(26.))
+                .child(app.draft.clone());
+            return page.child(text);
+        }
+        let (title, detail) = if let Some(mic) = app.sound_error {
+            page = page
+                .child(
+                    ui.area([389., 321., 66., 66.])
+                        .rounded_full()
+                        .bg(rgb(0x412936)),
+                )
+                .child(
+                    ui.icon(
+                        [389., 321., 66., 66.],
+                        if mic { "\u{ec54}" } else { "\u{e74f}" },
+                        RED,
+                    )
+                    .text_size(ui.p(22.)),
+                );
+            if app.status.contains("0x80070057") {
+                page = page.child(
+                    ui.label(
+                        [50., 473., 744., 26.],
+                        "If the device works in Windows, check your security app’s audio permissions.",
+                        13.,
+                        MUTED,
+                        NORMAL,
+                    )
+                    .justify_center(),
                 );
             }
-        }
-        label(62, 232, 111, 35, "Transcript", f.lead, INK);
-        label(155, 232, 73, 35, &timestamp(app.seconds), f.small, MUTED);
-        if app.active.is_some() && !app.importing() {
-            label(240, 232, 38, 35, "Mic", f.small, MUTED);
-            c.meter(269, 243, app.mic_level);
-            if app.meeting {
-                label(342, 232, 55, 35, "System", f.small, MUTED);
-                c.meter(396, 243, app.output_level);
+            if mic && app.status.starts_with("Mic access denied") {
+                (
+                    "Microphone access is off",
+                    "Open Mic privacy and allow desktop apps to use your microphone.",
+                )
+            } else if mic {
+                (
+                    "Microphone unavailable",
+                    "Check your input in Sound settings, then try again.",
+                )
+            } else {
+                (
+                    "Computer audio unavailable",
+                    "Check the default output in Sound settings, then try again.",
+                )
             }
-        }
-        c.panel(rect(62, 279, 720, 1), 0, LINE);
-        if !app.has_text() {
-            c.wave(
-                357,
-                app.mic_level.max(app.output_level),
-                app.active.is_some(),
-            );
-            let (main, hint) = if app.importing() {
+        } else {
+            let level = app.mic_level.max(app.output_level).clamp(0., 1.);
+            let energy = if idle {
+                0.87 + 0.13 * hover
+            } else if paused {
+                0.08
+            } else if importing || stopped {
+                0.58
+            } else {
+                0.13 + 0.87 * level.sqrt()
+            };
+            let moving = !idle && !paused && self.motion.enabled;
+            let phase = if moving {
+                ui.win.request_animation_frame();
+                self.opened.elapsed().as_secs_f32() * 3.6
+            } else {
+                0.
+            };
+            page = page.child(ui.wave([156., 315., 534., 79.], 89, energy, phase, MINT));
+            if app.awaiting_permission {
+                (
+                    "Allow microphone access",
+                    "Answer the Windows prompt to continue.",
+                )
+            } else if !can_start {
+                (
+                    "Choose a language pack",
+                    "Open Setup and install an offline speech pack.",
+                )
+            } else if importing {
                 (
                     "Transcribing audio",
-                    "Your WAV file stays on this PC. Press Esc to cancel.",
+                    "You can cancel this import at any time.",
+                )
+            } else if stopped {
+                (
+                    "Finishing your transcript",
+                    "Processing the last words on this device.",
                 )
             } else if paused {
                 ("Paused", "Resume to keep transcribing.")
-            } else if app.active.as_ref().is_some_and(|r| r.control.stopped()) {
-                ("Finishing up", "Your transcript will appear here.")
-            } else if app.active.is_some() {
+            } else if !idle && app.status.starts_with("Getting") {
                 (
-                    "Waiting for speech",
-                    "Your words will appear here as you speak.",
+                    "Getting ready",
+                    "Wait for the listening indicator before speaking.",
                 )
+            } else if !idle {
+                ("Listening", "Press Esc to cancel.")
             } else if app.meeting {
                 (
                     "Ready for your call",
-                    "Start a meeting to see a live transcript with timestamps.",
+                    "Start a meeting to see a transcript with timestamps.",
                 )
             } else {
                 (
                     "Ready when you are",
                     "Start dictation and speak into your microphone.",
                 )
-            };
-            c.text(rect(70, 407, 704, 34), main, f.title, INK, DT_CENTER);
-            c.text(rect(70, 447, 704, 25), hint, f.body, MUTED, DT_CENTER);
-        }
+            }
+        };
+        page.child(
+            ui.label([50., 403., 744., 37.], title, 23., INK, FontWeight::BOLD)
+                .justify_center(),
+        )
+        .child(
+            ui.label([50., 442., 744., 30.], detail, 15., MUTED, NORMAL)
+                .justify_center(),
+        )
     }
-    let color = if app.error { RED } else { BLUE };
-    label(
-        39,
-        541,
-        25,
-        38,
-        if app.error { "\u{e7ba}" } else { "\u{e72e}" },
-        f.icon,
-        color,
-    );
-    label(
-        67,
-        541,
-        634,
-        38,
-        &app.status,
-        f.body,
-        if app.error { RED } else { MUTED },
-    );
 }
 
-pub fn paint_window(hwnd: HWND) {
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let output = BeginPaint(hwnd, &mut ps);
-        APP.with(|app| {
-            let Ok(state) = app.try_borrow() else { return };
-            let Some(app) = state.as_ref() else { return };
-            let s = app.scale;
-            let (width, height) = (s.px(WIDTH), s.px(HEIGHT));
-            let dc = CreateCompatibleDC(output);
-            let bmp = CreateCompatibleBitmap(output, width, height);
-            let old = SelectObject(dc, bmp);
-            draw(app, dc);
-            BitBlt(output, 0, 0, width, height, dc, 0, 0, SRCCOPY);
-            SelectObject(dc, old);
-            DeleteObject(bmp);
-            DeleteDC(dc);
-        });
-        EndPaint(hwnd, &ps);
+fn settings(page: Div, ui: &Kit, app: &App) -> Div {
+    let available = app.update_task.is_none();
+    page.child(ui.title(97., "Your", "settings", MINT))
+        .child(ui.label(
+            [38., 158., 675., 35.],
+            "Choose Dictation or Meeting above to return to your transcript.",
+            14.,
+            MUTED,
+            NORMAL,
+        ))
+        .child(ui.label([62., 228., 610., 30.], "Vocabulary", 16., INK, BOLD))
+        .child(ui.label(
+            [62., 258., 710., 26.],
+            "Separate names or technical terms with commas. This list lasts until you quit.",
+            14.,
+            MUTED,
+            NORMAL,
+        ))
+        .child(
+            ui.area([62., 287., 720., 47.])
+                .rounded(ui.p(10.))
+                .border_1()
+                .border_color(rgb(0x405570)),
+        )
+        .child(ui.area([62., 356., 720., 1.]).bg(rgb(LINE)))
+        .child(ui.label(
+            [62., 370., 340., 33.],
+            format!("ChimeKey    v{}", updates::VERSION),
+            15.,
+            INK,
+            BOLD,
+        ))
+        .child(ui.toggle(
+            AUTO,
+            [62., 414., 170., 43.],
+            "Auto-update",
+            app.auto,
+            available,
+        ))
+        .child(ui.toggle(
+            STARTUP,
+            [248., 414., 240., 43.],
+            "Start with Windows",
+            app.startup,
+            true,
+        ))
+        .child(ui.button(
+            CHECK,
+            [573., 411., 207., 48.],
+            "",
+            if available {
+                "Check for updates"
+            } else {
+                "Checking…"
+            },
+            Style::Neutral,
+            available && !app.installed,
+        ))
+        .child(ui.label(
+            [62., 463., 680., 33.],
+            "Startup opens the tray icon. Recording stays off.",
+            14.,
+            MUTED,
+            NORMAL,
+        ))
+}
+
+fn about(mut page: Div, ui: &Kit) -> Div {
+    page = page
+        .child(ui.title(97., "About", "ChimeKey", MINT))
+        .child(ui.label(
+            [38., 158., 690., 35.],
+            format!(
+                "Windows preview  ·  v{}  ·  Rust, GPUI and TinyASR",
+                updates::VERSION
+            ),
+            14.,
+            MUTED,
+            NORMAL,
+        ));
+    for (i, (topic, detail)) in [
+        (
+            "Dictation",
+            "Hold Ctrl + Alt + Space in a text field. Speak after Listening appears, then release.",
+        ),
+        (
+            "Meeting",
+            "Ask everyone first. Computer audio includes other apps and notifications.",
+        ),
+        (
+            "Your privacy",
+            "Speech stays on this PC. Copy or save your draft before you quit.",
+        ),
+        (
+            "System tray",
+            "Close the idle window to keep the shortcut. Right-click the icon to quit.",
+        ),
+        (
+            "Updates",
+            "Check for updates in Settings. Updates come from GitHub.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = 227. + i as f32 * 56.;
+        page = page
+            .child(ui.label([60., y, 130., 38.], topic, 14., INK, BOLD))
+            .child(ui.label([190., y, 596., 38.], detail, 14., MUTED, NORMAL));
+        if i < 4 {
+            page = page.child(ui.area([60., y + 46., 722., 1.]).bg(rgb(LINE)));
+        }
+    }
+    page
+}
+
+impl Render for Screen {
+    fn render(&mut self, win: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        APP.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|state| state.as_ref().map(|app| self.page(app, win)))
+                .unwrap_or_else(|| gpui::div().size_full().bg(rgb(PAGE)))
+        })
     }
 }
+#[cfg(all(test, feature = "preview"))]
+mod preview;

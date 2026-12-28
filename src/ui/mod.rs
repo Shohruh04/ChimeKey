@@ -1,33 +1,31 @@
-//! Window and control handles belong to the creating UI thread.
-mod motion;
+//! GPUI owns the visible windows. A hidden Windows session window receives
+//! shortcuts, tray commands, power notifications and setup's safe exit request.
+mod kit;
+mod microphone;
+mod overlay;
 mod paint;
-mod shapes;
 mod tray;
-
+mod windows;
 use crate::{
     engine::{Event, Mode, Recording},
     input::down,
     speech::{self, Language},
     updates,
 };
+use gpui::AppContext;
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
     sync::mpsc::TryRecvError,
     time::{Duration, Instant},
 };
+use windows::*;
 use windows_sys::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
-        System::{
-            LibraryLoader::GetModuleHandleW,
-            RemoteDesktop::*,
-            SystemServices::{SS_CENTER, SS_CENTERIMAGE},
-        },
+        System::{LibraryLoader::GetModuleHandleW, RemoteDesktop::*},
         UI::{
-            Controls::{Dialogs::*, *},
-            HiDpi::*,
+            Controls::Dialogs::*,
             Input::KeyboardAndMouse::*,
             Shell::{NIM_ADD, NIM_DELETE, NIM_MODIFY},
             WindowsAndMessaging::*,
@@ -45,8 +43,6 @@ const PAUSE: usize = 104;
 const COPY: usize = 105;
 const SAVE: usize = 106;
 const LANGUAGE: usize = 107;
-const DRAFT: usize = 108;
-const WORDS: usize = 109;
 const ABOUT: usize = 110;
 const CHECK: usize = 111;
 const AUTO: usize = 112;
@@ -54,66 +50,32 @@ const SETTINGS: usize = 113;
 const MIC: usize = 114;
 const STARTUP: usize = 115;
 const IMPORT: usize = 116;
+const SOUND: usize = 117;
+const PRIVACY: usize = 118;
 const HOTKEY: i32 = 1;
 const LIVE: usize = 1;
 const UPDATES: usize = 2;
 
-#[derive(Clone, Copy)]
-struct Scale(i32);
-impl Scale {
-    fn px(self, x: i32) -> i32 {
-        (x * self.0 + 48) / 96
-    }
-    fn rect(self, x: i32, y: i32, w: i32, h: i32) -> RECT {
-        RECT {
-            left: self.px(x),
-            top: self.px(y),
-            right: self.px(x + w),
-            bottom: self.px(y + h),
-        }
-    }
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
-fn set_text(hwnd: HWND, s: &str) {
-    unsafe {
-        SetWindowTextW(hwnd, wide(s).as_ptr());
-    }
-}
-fn window_text(hwnd: HWND) -> String {
-    unsafe {
-        let mut buf = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
-        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        String::from_utf16_lossy(&buf[..n as usize])
-    }
-}
 fn timestamp(s: usize) -> String {
     format!("{:02}:{:02}", s / 60, s % 60)
 }
 fn msg(parent: HWND, s: &str, kind: u32) -> i32 {
     unsafe { MessageBoxW(parent, wide(s).as_ptr(), w!("ChimeKey"), kind) }
 }
-fn redraw(h: HWND) {
-    unsafe {
-        InvalidateRect(h, null(), 0);
-    }
-}
-fn ctrl(h: HWND, id: usize) -> HWND {
-    unsafe { GetDlgItem(h, id as i32) }
-}
-fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {
-    unsafe { SendMessageW(h, msg, w, l) }
-}
-
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 
 struct App {
     hwnd: HWND,
     overlay: HWND,
-    scale: Scale,
-    fonts: paint::Fonts,
+    session: HWND,
+    words: Vocabulary,
+    draft: gpui::SharedString,
+    scroll: gpui::ScrollHandle,
+    include_mic: bool,
+    awaiting_permission: bool,
+    startup: bool,
+    auto: bool,
+    about: bool,
     choices: Vec<Language>,
     tray_ready: bool,
     hotkey: bool,
@@ -124,6 +86,9 @@ struct App {
     seconds: usize,
     status: String,
     error: bool,
+    sound_error: Option<bool>,
+    goal_levels: [f32; 2],
+    animated: bool,
     mic_level: f32,
     output_level: f32,
     original: String,
@@ -134,136 +99,21 @@ struct App {
 }
 
 impl App {
-    fn new(hwnd: HWND, s: Scale) -> Self {
-        let fonts = paint::Fonts::new(s);
+    fn new(hwnd: HWND, session: HWND) -> Self {
         let choices = speech::installed(&speech::model_dir());
         let hotkey = cfg!(test)
             || unsafe {
                 RegisterHotKey(
-                    hwnd,
+                    session,
                     HOTKEY,
                     MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                     VK_SPACE as u32,
                 ) != 0
             };
-        let add = |id: usize, class: &str, txt: &str, style: u32, rect: RECT, font: HFONT| {
-            let child = unsafe {
-                CreateWindowExW(
-                    0,
-                    wide(class).as_ptr(),
-                    wide(txt).as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
-                    rect.left,
-                    rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
-                    hwnd,
-                    id as HMENU,
-                    GetModuleHandleW(null()),
-                    null(),
-                )
-            };
-            send(child, WM_SETFONT, font as usize, 0);
-            if class == "BUTTON" && style == BS_OWNERDRAW as u32 {
-                motion::attach(child);
-            }
-            child
-        };
-        let button = |id, label, x, y, w, h| {
-            add(
-                id,
-                "BUTTON",
-                label,
-                BS_OWNERDRAW as u32,
-                s.rect(x, y, w, h),
-                fonts.body,
-            )
-        };
         let initial = choices
             .iter()
             .position(|i| i.name == "English")
             .unwrap_or(0);
-        button(DICTATE, "Dictation", 272, 25, 131, 38);
-        button(MEETING, "Meeting", 407, 25, 129, 38);
-        button(
-            LANGUAGE,
-            choices
-                .get(initial)
-                .map_or("No packs", |item| item.name.as_str()),
-            582,
-            22,
-            169,
-            44,
-        );
-        button(SETTINGS, "Settings", 766, 22, 44, 44);
-        button(PAUSE, "Pause", 524, 128, 96, 48);
-        button(RECORD, "Start", 634, 126, 172, 52);
-        add(
-            MIC,
-            "BUTTON",
-            "Include my mic",
-            BS_AUTOCHECKBOX as u32,
-            s.rect(473, 138, 153, 30),
-            fonts.body,
-        );
-        button(IMPORT, "Import WAV", 457, 231, 144, 38);
-        button(COPY, "Copy", 605, 231, 91, 38);
-        button(SAVE, "Save", 700, 231, 85, 38);
-        let draft = add(
-            DRAFT,
-            "EDIT",
-            "",
-            (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32 | WS_VSCROLL,
-            s.rect(62, 293, 719, 208),
-            fonts.edit,
-        );
-        send(draft, EM_SETLIMITTEXT, 4_000_000, 0);
-        let words = add(
-            WORDS,
-            "EDIT",
-            "",
-            ES_AUTOHSCROLL as u32,
-            s.rect(79, 299, 675, 25),
-            fonts.body,
-        );
-        send(words, EM_SETLIMITTEXT, 800, 0);
-        let auto = add(
-            AUTO,
-            "BUTTON",
-            "Auto-update",
-            BS_AUTOCHECKBOX as u32,
-            s.rect(62, 421, 174, 30),
-            fonts.body,
-        );
-        send(auto, BM_SETCHECK, updates::auto_enabled() as usize, 0);
-        let startup = add(
-            STARTUP,
-            "BUTTON",
-            "Start with Windows",
-            BS_AUTOCHECKBOX as u32,
-            s.rect(251, 421, 237, 30),
-            fonts.body,
-        );
-        send(startup, BM_SETCHECK, tray::enabled() as usize, 0);
-        button(CHECK, "Check for updates", 575, 421, 204, 46);
-        button(ABOUT, "About", 710, 540, 96, 40);
-        let overlay = unsafe {
-            CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                w!("STATIC"),
-                w!("ChimeKey"),
-                WS_POPUP | SS_CENTER | SS_CENTERIMAGE,
-                0,
-                0,
-                s.px(418),
-                s.px(48),
-                null_mut(),
-                null_mut(),
-                GetModuleHandleW(null()),
-                null(),
-            )
-        };
-        send(overlay, WM_SETFONT, fonts.body as usize, 0);
         let status = if choices.is_empty() {
             "No language packs found. See README for setup."
         } else if !hotkey {
@@ -273,9 +123,16 @@ impl App {
         };
         let app = Self {
             hwnd,
-            overlay,
-            scale: s,
-            fonts,
+            overlay: null_mut(),
+            session,
+            words: Vocabulary::new(hwnd, session),
+            draft: Default::default(),
+            scroll: Default::default(),
+            include_mic: false,
+            awaiting_permission: false,
+            about: false,
+            auto: updates::auto_enabled(),
+            startup: tray::enabled(),
             tray_ready: false,
             hotkey,
             meeting: false,
@@ -285,6 +142,9 @@ impl App {
             seconds: 0,
             status: status.into(),
             error: choices.is_empty(),
+            sound_error: None,
+            goal_levels: [0.; 2],
+            animated: kit::animations(),
             mic_level: 0.,
             output_level: 0.,
             choices,
@@ -299,17 +159,8 @@ impl App {
     }
 
     fn has_text(&self) -> bool {
-        unsafe { GetWindowTextLengthW(ctrl(self.hwnd, DRAFT)) > 0 }
+        !self.draft.is_empty()
     }
-    fn show(&self, id: usize, visible: bool) {
-        unsafe {
-            ShowWindow(
-                ctrl(self.hwnd, id),
-                if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
-            );
-        }
-    }
-
     fn languages(&mut self) {
         unsafe {
             let menu = CreatePopupMenu();
@@ -324,14 +175,12 @@ impl App {
                 };
                 AppendMenuW(menu, flags, i + 1, wide(&item.name).as_ptr());
             }
-            let mut r = RECT::default();
-            let control = ctrl(self.hwnd, LANGUAGE);
-            GetWindowRect(control, &mut r);
+            let top = menu_position(self.hwnd, 750, 73);
             let selection = TrackPopupMenu(
                 menu,
                 TPM_RIGHTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                r.right,
-                r.bottom,
+                top.x,
+                top.y,
                 0,
                 self.hwnd,
                 null(),
@@ -345,9 +194,7 @@ impl App {
 
     fn select_language(&mut self, index: usize) {
         self.selected = index;
-        let control = ctrl(self.hwnd, LANGUAGE);
-        set_text(control, &self.choices[index].name);
-        redraw(control);
+        redraw(self.hwnd);
     }
 
     fn toggle_startup(&mut self, on: bool) {
@@ -367,12 +214,8 @@ impl App {
                 true,
             );
         }
-        send(
-            ctrl(self.hwnd, STARTUP),
-            BM_SETCHECK,
-            tray::enabled() as usize,
-            0,
-        );
+        self.startup = tray::enabled();
+        redraw(self.hwnd);
     }
 
     fn importing(&self) -> bool {
@@ -395,103 +238,57 @@ impl App {
 
     fn controls(&self) {
         if self.tray_ready {
-            tray::notify(self.hwnd, NIM_MODIFY, self.tray_tip());
+            tray::notify(self.session, NIM_MODIFY, self.tray_tip());
         }
-        let busy = self.active.is_some();
-        let available = !self.choices.is_empty();
-        let home = !self.settings;
-        self.show(DRAFT, home && self.has_text());
-        for id in [WORDS, AUTO, STARTUP, CHECK] {
-            self.show(id, !home);
-        }
-        for id in [RECORD, SAVE, COPY] {
-            self.show(id, home);
-        }
-        self.show(IMPORT, home && !busy);
-        self.show(PAUSE, home && self.meeting && busy);
-        self.show(MIC, home && self.meeting && !busy);
-        unsafe {
-            SetWindowLongPtrW(
-                ctrl(self.hwnd, SETTINGS),
-                GWLP_USERDATA,
-                self.settings as isize,
-            );
-        }
-        redraw(ctrl(self.hwnd, SETTINGS));
-        let updating = self.update_task.is_some();
-        let enabled = |id, on: bool| unsafe {
-            let child = ctrl(self.hwnd, id);
-            EnableWindow(child, on as i32);
-            redraw(child);
-        };
-        for (id, on) in [(DICTATE, !self.meeting), (MEETING, self.meeting)] {
-            unsafe {
-                SetWindowLongPtrW(ctrl(self.hwnd, id), GWLP_USERDATA, (on && home) as isize);
-            }
-            enabled(id, !busy);
-        }
-        enabled(IMPORT, available && !busy);
-        enabled(SETTINGS, !busy);
-        enabled(LANGUAGE, !busy && available);
-        enabled(WORDS, !busy);
-        enabled(
-            PAUSE,
-            busy && self.meeting && self.active.as_ref().is_some_and(|r| !r.control.stopped()),
-        );
-        enabled(
-            RECORD,
-            available && !self.active.as_ref().is_some_and(|r| r.control.stopped()),
-        );
-        enabled(CHECK, !busy && !updating && !self.installed);
-        enabled(AUTO, !updating);
-        enabled(ABOUT, !busy);
-        enabled(COPY, !busy && self.has_text());
-        enabled(SAVE, !busy && self.has_text());
-        let paused = self.active.as_ref().is_some_and(|r| r.control.paused());
-        set_text(
-            ctrl(self.hwnd, PAUSE),
-            if paused { "Resume" } else { "Pause" },
-        );
-        set_text(
-            ctrl(self.hwnd, RECORD),
-            if self.importing() {
-                "Cancel import"
-            } else if busy {
-                "Stop"
-            } else if self.meeting {
-                "Start meeting"
-            } else {
-                "Start dictation"
-            },
-        );
+        self.words.show(self.settings && !self.about);
         redraw(self.hwnd);
     }
-
     fn status(&mut self, text: &str, error: bool) {
         self.status = text.to_owned();
         self.error = error;
+        self.sound_error = if error && text.starts_with("Mic ") {
+            Some(true)
+        } else if error && text.starts_with("Computer audio ") {
+            Some(false)
+        } else {
+            None
+        };
+
         redraw(self.hwnd);
     }
 
-    fn show_overlay(&self, s: &str) {
-        set_text(self.overlay, s);
-        unsafe {
-            let mut work = RECT::default();
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
-            SetWindowPos(
-                self.overlay,
-                HWND_TOPMOST,
-                (work.right + work.left - self.scale.px(418)) / 2,
-                work.bottom - self.scale.px(74),
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
+    fn shortcut_status(&self) {
+        if unsafe { GetForegroundWindow() } == self.hwnd {
+            overlay::hide(self.overlay);
+            return;
         }
+        let (title, detail) = if self.sound_error.is_some() {
+            (
+                "Microphone unavailable",
+                "Open ChimeKey to check Windows Sound.",
+            )
+        } else if self.error {
+            ("Dictation interrupted", "Open ChimeKey for details.")
+        } else if self.status.starts_with("Cancelled") {
+            ("Dictation cancelled", "Your previous text is unchanged.")
+        } else if self.status.starts_with("Text sent") {
+            ("Text inserted", "Check your text before sending.")
+        } else if self.status.starts_with("No speech") {
+            (
+                "No speech detected",
+                "Hold Ctrl + Alt + Space to try again.",
+            )
+        } else {
+            (
+                "Review your dictation",
+                "Open ChimeKey to check or copy the draft.",
+            )
+        };
+        overlay::show(self.overlay, title, detail, self.error);
     }
 
     fn start(&mut self, shortcut: bool) {
-        if self.active.is_some() {
+        if self.active.is_some() || self.awaiting_permission {
             return;
         }
         let index = self.selected;
@@ -499,13 +296,14 @@ impl App {
             return;
         };
         let mode = if shortcut {
+            self.about = false;
             self.settings = false;
             self.meeting = false;
             Mode::Dictation {
                 target: Some(unsafe { GetForegroundWindow() } as usize),
             }
         } else if self.meeting {
-            let mic = send(ctrl(self.hwnd, MIC), BM_GETCHECK, 0, 0) == 1;
+            let mic = self.include_mic;
             let message = if mic {
                 "Start transcribing your microphone and all computer audio?\n\nOther apps and notifications can be heard. Muting in the call will not mute ChimeKey.\n\nChoose OK only if everyone has agreed."
             } else {
@@ -523,11 +321,10 @@ impl App {
         } else {
             Mode::Dictation { target: None }
         };
-        self.begin(Recording::start(
-            mode,
-            language,
-            window_text(ctrl(self.hwnd, WORDS)),
-        ));
+        if mode.uses_mic() && !self.check_microphone() {
+            return;
+        }
+        self.begin(Recording::start(mode, language, self.words.text()));
     }
 
     fn import_wav(&mut self) {
@@ -554,24 +351,29 @@ impl App {
         );
         self.settings = false;
         self.meeting = false;
-        self.begin(Recording::import(
-            path.into(),
-            language,
-            window_text(ctrl(self.hwnd, WORDS)),
-        ));
+        self.begin(Recording::import(path.into(), language, self.words.text()));
     }
 
     fn begin(&mut self, recording: Recording) {
         let shortcut = recording.mode.shortcut();
-        self.original = window_text(ctrl(self.hwnd, DRAFT));
-        set_text(ctrl(self.hwnd, DRAFT), "");
+        self.original = self.draft.to_string();
+        self.about = false;
+        self.draft = Default::default();
         self.seconds = 0;
         self.active = Some(recording);
         if shortcut {
-            self.show_overlay("ChimeKey    •    Getting ready…");
+            unsafe {
+                KillTimer(self.session, HIDE);
+            }
+            overlay::show(
+                self.overlay,
+                "Getting ready",
+                "Wait for the listening indicator.",
+                false,
+            );
         }
         unsafe {
-            SetTimer(self.hwnd, LIVE, 25, None);
+            SetTimer(self.session, LIVE, 16, None);
         }
         self.status(
             if self.importing() {
@@ -593,7 +395,12 @@ impl App {
                 rec.control.stop()
             }
             if rec.mode.shortcut() {
-                self.show_overlay("ChimeKey    •    Finishing…");
+                overlay::show(
+                    self.overlay,
+                    "Finishing dictation",
+                    "Processing speech on this PC.",
+                    false,
+                );
             }
             self.status(
                 if cancel {
@@ -607,13 +414,10 @@ impl App {
         }
     }
 
-    fn set_draft(&self, text: &str) {
-        let draft = ctrl(self.hwnd, DRAFT);
-        set_text(draft, text);
-        self.show(DRAFT, !text.is_empty() && !self.settings);
+    fn set_draft(&mut self, text: &str) {
+        self.draft = text.replace("\r\n", "\n").into();
+        self.scroll.scroll_to_bottom();
         redraw(self.hwnd);
-        send(draft, EM_SETSEL, i32::MAX as usize, -1);
-        send(draft, EM_SCROLLCARET, 0, 0);
     }
 
     fn tick(&mut self) {
@@ -623,6 +427,27 @@ impl App {
                 self.stop(true);
             } else if active.mode.shortcut() && !down(VK_SPACE) {
                 self.stop(false);
+            }
+        }
+        if let Some(active) = &self.active {
+            let smooth = |now: f32, target: f32| {
+                if self.animated {
+                    now + (target - now) * if target > now { 0.47 } else { 0.19 }
+                } else {
+                    target
+                }
+            };
+            let next = smooth(self.mic_level, self.goal_levels[0]);
+            let output = smooth(self.output_level, self.goal_levels[1]);
+            if (next - self.mic_level).abs() + (output - self.output_level).abs() > 0.0002 {
+                self.mic_level = next;
+                self.output_level = output;
+                if active.mode.shortcut() {
+                    overlay::level(self.overlay, next);
+                }
+                if unsafe { IsWindowVisible(self.hwnd) } != 0 {
+                    redraw(self.hwnd);
+                }
             }
         }
         while let Some(active) = &self.active {
@@ -636,8 +461,11 @@ impl App {
             match evt {
                 Event::Listening if !active.control.stopped() => {
                     if active.mode.shortcut() {
-                        self.show_overlay(
-                            "●   Listening    ·    Release Space to finish    ·    Esc cancels",
+                        overlay::show(
+                            self.overlay,
+                            "Listening",
+                            "Release Space to finish   •   Esc to cancel",
+                            false,
                         );
                     }
                     self.status("Listening. Press Esc to cancel.", false);
@@ -649,8 +477,7 @@ impl App {
                     seconds,
                     gap,
                 } => {
-                    self.mic_level = mic;
-                    self.output_level = output;
+                    self.goal_levels = [mic, output];
                     self.seconds = seconds;
                     if gap {
                         self.status("Audio gap detected. Check your transcript.", true);
@@ -667,27 +494,31 @@ impl App {
                     let via_key = active.mode.shortcut();
                     self.active = None;
                     unsafe {
-                        KillTimer(self.hwnd, LIVE);
+                        KillTimer(self.session, LIVE);
                     }
+                    self.goal_levels = [0.; 2];
                     self.mic_level = 0.;
                     self.output_level = 0.;
                     if cancelled || !self.has_text() {
-                        self.set_draft(&self.original);
+                        self.draft = std::mem::take(&mut self.original).into();
                     }
                     if cancelled {
                         self.status("Cancelled. Your previous transcript is unchanged.", false);
                     } else {
                         match outcome {
                             Ok(s) => self.status(&s, false),
+                            Err(s) if s.starts_with("Mic access denied") => {
+                                self.mic_settings_prompt()
+                            }
                             Err(s) => self.status(&s, true),
                         }
                     }
                     self.original = String::new();
                     self.controls();
                     if via_key {
-                        self.show_overlay(&self.status);
+                        self.shortcut_status();
                         unsafe {
-                            SetTimer(self.hwnd, HIDE, 2300, None);
+                            SetTimer(self.session, HIDE, 2300, None);
                         }
                     }
                 }
@@ -708,14 +539,11 @@ impl App {
     }
 
     fn update_tick(&mut self) {
-        if self.active.is_some() {
+        if self.active.is_some() || self.awaiting_permission {
             return;
         }
         let Some(task) = &self.update_task else {
-            if !self.installed
-                && Instant::now() >= self.next_check
-                && send(ctrl(self.hwnd, AUTO), BM_GETCHECK, 0, 0) == 1
-            {
+            if !self.installed && Instant::now() >= self.next_check && self.auto {
                 self.check(true)
             }
             return;
@@ -768,7 +596,7 @@ impl App {
     }
 
     fn save(&mut self) {
-        let draft = window_text(ctrl(self.hwnd, DRAFT));
+        let draft = self.draft.replace('\n', "\r\n");
         if draft.is_empty() {
             self.status("There’s no transcript to save yet.", false);
             return;
@@ -806,12 +634,17 @@ impl App {
     fn action(&mut self, id: usize) {
         match id {
             SETTINGS if self.active.is_none() => {
+                self.about = false;
                 self.settings = !self.settings;
                 self.controls();
             }
             LANGUAGE if self.active.is_none() => self.languages(),
             DICTATE | MEETING if self.active.is_none() => {
+                self.about = false;
                 self.settings = false;
+                if self.sound_error.is_some() && self.meeting != (id == MEETING) {
+                    self.status("Ready. Speech stays on this device.", false);
+                }
                 self.meeting = id == MEETING;
                 self.controls();
             }
@@ -840,23 +673,50 @@ impl App {
                 }
             }
             COPY => {
-                let edit = ctrl(self.hwnd, DRAFT);
-                if unsafe { GetWindowTextLengthW(edit) } > 0 {
-                    send(edit, EM_SETSEL, 0, -1);
-                    send(edit, WM_COPY, 0, 0);
+                if self.has_text() {
+                    copy_text(self.draft.to_string());
                     self.status("Transcript copied.", false);
                 } else {
                     self.status("There’s no transcript to copy yet.", false);
                 }
             }
+            SOUND | PRIVACY if self.active.is_none() => unsafe {
+                let result = windows_sys::Win32::UI::Shell::ShellExecuteW(
+                    self.hwnd,
+                    w!("open"),
+                    if id == PRIVACY {
+                        w!("ms-settings:privacy-microphone")
+                    } else {
+                        w!("ms-settings:sound")
+                    },
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                );
+                if (result as isize) <= 32 {
+                    msg(
+                        self.hwnd,
+                        if id == PRIVACY {
+                            "Open Windows Settings, then Privacy & security and Microphone."
+                        } else {
+                            "Open Windows Settings, then System and Sound."
+                        },
+                        MB_ICONINFORMATION,
+                    );
+                }
+            },
             IMPORT if self.active.is_none() => self.import_wav(),
             SAVE => self.save(),
             CHECK => self.check(false),
-            STARTUP => self.toggle_startup(send(ctrl(self.hwnd, STARTUP), BM_GETCHECK, 0, 0) == 1),
+            STARTUP => self.toggle_startup(!self.startup),
+            MIC if self.active.is_none() => {
+                self.include_mic = !self.include_mic;
+                self.controls();
+            }
             AUTO => {
-                let toggle = ctrl(self.hwnd, AUTO);
-                let enabled = send(toggle, BM_GETCHECK, 0, 0) == 1;
+                let enabled = !self.auto;
                 if updates::set_auto(enabled).is_ok() {
+                    self.auto = enabled;
                     self.status(
                         if enabled {
                             "Auto-update is on. Updates install while idle."
@@ -867,85 +727,46 @@ impl App {
                     );
                     self.next_check = Instant::now();
                 } else {
-                    send(toggle, BM_SETCHECK, !enabled as usize, 0);
                     self.status("Could not save this preference.", true);
                 }
             }
-            ABOUT => {
-                msg(
-                    self.hwnd,
-                    &format!(
-                        "ChimeKey  {}   •   Windows preview\n\nTurn speech into text or take notes during a call. Use Import WAV for an existing recording.\n\nDictation\nClick Start dictation to write here. To type in another app, hold Ctrl + Alt + Space in a text box and release when done. If the field is unavailable, copy the draft here.\n\nMeeting\nAsk everyone before recording. Choose computer audio alone or include your microphone. Muting a call does not mute ChimeKey.\n\nSystem tray\nClose the window to keep your shortcut ready. Right-click the tray icon for quick actions, Start with Windows or Quit ChimeKey. Signing in never starts recording.\n\nPrivacy\nTinyASR uses your CPU. No GPU is required. Save or copy your draft before starting another session or quitting. Audio stays on your PC. Updates use GitHub.\n\ngithub.com/Shohruh04/ChimeKey",
-                        updates::VERSION
-                    ),
-                    MB_OK | MB_ICONINFORMATION,
-                );
+            ABOUT if self.active.is_none() => {
+                self.about = !self.about;
+                self.controls();
             }
             _ => {}
         }
     }
 }
-
 const HIDE: usize = 3;
 static TASKBAR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let explorer_restarted = message != 0 && TASKBAR.get() == Some(&message);
         match message {
-            WM_PAINT => {
-                paint::paint_window(hwnd);
-                return 0;
-            }
-            WM_ERASEBKGND => return 1,
-            WM_DRAWITEM if lp != 0 => {
-                let info = &*(lp as *const DRAWITEMSTRUCT);
-                if info.CtlType == ODT_BUTTON {
-                    let s = Scale(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i32);
-                    paint::button(
-                        info,
-                        s,
-                        GetWindowLongPtrW(info.hwndItem, GWLP_USERDATA) != 0,
-                    );
-                    return 1;
-                }
-            }
-            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
-                let dc = wp as HDC;
-                let bg = if GetDlgCtrlID(lp as HWND) == MIC as i32 {
-                    paint::PAGE
-                } else {
-                    0xffffff
-                };
-                SetBkColor(dc, bg);
-                SetTextColor(dc, paint::INK);
-                SetDCBrushColor(dc, bg);
-                return GetStockObject(DC_BRUSH) as isize;
-            }
-            WM_SETCURSOR if lp as u16 == HTCLIENT as u16 => {
-                let id = GetDlgCtrlID(wp as HWND) as usize;
-                if matches!(
-                    id,
-                    DICTATE
-                        | MEETING
-                        | LANGUAGE
-                        | RECORD
-                        | SETTINGS
-                        | ABOUT
-                        | IMPORT
-                        | COPY
-                        | SAVE
-                        | CHECK
-                        | PAUSE
-                ) && IsWindowEnabled(wp as HWND) != 0
-                {
-                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
-                    return 1;
-                }
-                return DefWindowProcW(hwnd, message, wp, lp);
-            }
             tray::CALLBACK if wp == 1 && lp as u32 == WM_RBUTTONUP => {
                 tray::menu(hwnd);
                 return 0;
+            }
+            // Setup may close an idle session, but never discard an unsaved draft,
+            // vocabulary, or an active capture. A modal dialog also blocks exit.
+            crate::installation::REQUEST_EXIT => {
+                let ready = APP.with(|cell| {
+                    cell.try_borrow().is_ok_and(|s| {
+                        s.as_ref().is_some_and(|app| {
+                            app.active.is_none()
+                                && !app.awaiting_permission
+                                && app.update_task.is_none()
+                                && !app.has_text()
+                                && app.words.text().is_empty()
+                        })
+                    })
+                });
+                return if ready {
+                    DestroyWindow(hwnd) as isize
+                } else {
+                    0
+                };
             }
             WM_DESTROY => {
                 tray::notify(hwnd, NIM_DELETE, "");
@@ -958,6 +779,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                 || matches!(
                     message,
                     WM_COMMAND
+                        | microphone::RESULT
                         | WM_TIMER
                         | WM_HOTKEY
                         | WM_WTSSESSION_CHANGE
@@ -980,26 +802,29 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         _ if explorer_restarted => {
                             app.tray_ready = tray::notify(hwnd, NIM_ADD, app.tray_tip());
                             if !app.tray_ready {
-                                tray::show(hwnd);
+                                tray::show(app.hwnd);
                             }
                         }
-                        tray::SHOW => tray::show(hwnd),
-                        tray::CALLBACK if wp == 1 && lp as u32 == WM_LBUTTONUP => tray::show(hwnd),
+                        tray::SHOW => tray::show(app.hwnd),
+                        tray::CALLBACK if wp == 1 && lp as u32 == WM_LBUTTONUP => {
+                            tray::show(app.hwnd)
+                        }
                         WM_SIZE
                             if wp == SIZE_MINIMIZED as usize
                                 && app.tray_ready
                                 && app.active.is_none() =>
                         {
-                            ShowWindow(hwnd, SW_HIDE);
+                            ShowWindow(app.hwnd, SW_HIDE);
                         }
-                        WM_COMMAND if wp >> 16 == BN_CLICKED as usize => app.action(wp & 0xffff),
+                        microphone::RESULT => app.permission_result(wp == 1),
+                        WM_COMMAND if !app.awaiting_permission => app.action(wp & 0xffff),
                         WM_HOTKEY if wp == HOTKEY as usize && down(VK_SPACE) => app.start(true),
                         WM_TIMER if wp == LIVE => app.tick(),
                         WM_TIMER if wp == UPDATES => app.update_tick(),
                         WM_TIMER if wp == HIDE => {
                             KillTimer(hwnd, HIDE);
                             if !app.active.as_ref().is_some_and(|a| a.mode.shortcut()) {
-                                ShowWindow(app.overlay, SW_HIDE);
+                                overlay::hide(app.overlay);
                             }
                         }
                         WM_WTSSESSION_CHANGE if wp == WTS_SESSION_LOCK as usize => app.stop(true),
@@ -1010,7 +835,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                                 return true;
                             }
                             if app.tray_ready {
-                                ShowWindow(hwnd, SW_HIDE);
+                                ShowWindow(app.hwnd, SW_HIDE);
                             } else {
                                 DestroyWindow(hwnd);
                             }
@@ -1030,11 +855,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
 }
 
 pub fn run() {
-    let Some(_graphics) = shapes::Runtime::start() else {
-        return;
-    };
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         let instance = GetModuleHandleW(null());
         let class = w!("ChimeKey.Session");
         let background = std::env::args_os().any(|a| a == "--background");
@@ -1067,58 +888,86 @@ pub fn run() {
         if RegisterClassW(&wc) == 0 {
             return;
         }
-        let mut work = RECT::default();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
-        let s = Scale(
-            (GetDpiForSystem() as i32)
-                .min((work.bottom - work.top - 90) * 96 / HEIGHT)
-                .min((work.right - work.left - 40) * 96 / WIDTH)
-                .max(72),
-        );
-        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let mut bounds = s.rect(0, 0, WIDTH, HEIGHT);
-        AdjustWindowRectEx(&mut bounds, style, 0, 0);
-        let width = bounds.right - bounds.left;
-        let height = bounds.bottom - bounds.top;
-        let hwnd = CreateWindowExW(
-            0,
+
+        let session = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
             class,
-            w!("ChimeKey"),
-            style,
-            (work.right + work.left - width) / 2,
-            (work.bottom + work.top - height) / 2,
-            width,
-            height,
+            w!("ChimeKey session"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
             null_mut(),
             null_mut(),
             instance,
             null(),
         );
-        if hwnd.is_null() {
+        if session.is_null() {
             return;
         }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, s.0 as isize);
-        let mut app = App::new(hwnd, s);
-        app.tray_ready = tray::notify(hwnd, NIM_ADD, app.tray_tip());
-        let visible = !background || !app.tray_ready;
-        APP.with(|cell| cell.replace(Some(app)));
-        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
-        SetTimer(hwnd, UPDATES, 1000, None);
-        if visible {
-            tray::show(hwnd);
-        }
-        let mut event = MSG::default();
-        while GetMessageW(&mut event, null_mut(), 0, 0) > 0 {
-            if event.message == WM_KEYDOWN && event.wParam == VK_TAB as usize {
-                motion::keyboard(true);
+        let gui = match kit::application() {
+            Ok(app) => app,
+            Err(e) => {
+                msg(
+                    null_mut(),
+                    &format!("Unable to start the Windows interface. {e}"),
+                    MB_ICONERROR,
+                );
+                return;
             }
-            if IsDialogMessageW(hwnd, &event) == 0 {
-                TranslateMessage(&event);
-                DispatchMessageW(&event);
-            }
+        };
+        gui.run(move |cx| {
+            windows::connect(cx);
+            let open = cx.open_window(
+                kit::options(cx, "ChimeKey", WIDTH as f32, HEIGHT as f32),
+                move |window, cx| {
+                    let hwnd = kit::hwnd(window);
+                    kit::place(hwnd, WIDTH as f32, HEIGHT as f32);
+                    window.bounds_changed(cx);
+                    window.on_window_should_close(cx, move |_, _| {
+                        PostMessageW(session, WM_CLOSE, 0, 0);
+                        false
+                    });
+                    let mut app = App::new(hwnd, session);
+                    app.tray_ready = tray::notify(session, NIM_ADD, app.tray_tip());
+                    let visible = !background || !app.tray_ready;
+                    APP.with(|c| c.replace(Some(app)));
+                    WTSRegisterSessionNotification(session, NOTIFY_FOR_THIS_SESSION);
+                    SetTimer(session, UPDATES, 1000, None);
+                    if visible {
+                        tray::show(hwnd);
+                    }
+                    cx.new(|_| paint::Screen::new())
+                },
+            );
+            cx.spawn(async move |cx| {
+                if let Err(e) = open.await {
+                    msg(
+                        null_mut(),
+                        &format!("ChimeKey could not open its DirectX window. {e}"),
+                        MB_ICONERROR,
+                    );
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+                let opts = cx.update(overlay::options);
+                if let Ok(pill) = cx.open_window(opts, overlay::create).await {
+                    let _ = pill.update(cx, |_, w, _| {
+                        APP.with_borrow_mut(|app| {
+                            if let Some(app) = app {
+                                app.overlay = kit::hwnd(w);
+                            }
+                        });
+                    });
+                }
+            })
+            .detach();
+        });
+        if IsWindow(session) != 0 {
+            DestroyWindow(session);
         }
-        if let Some(app) = APP.with(|cell| cell.take()) {
-            DestroyWindow(app.overlay);
-        }
+        APP.take();
+        windows::disconnect();
     }
 }
