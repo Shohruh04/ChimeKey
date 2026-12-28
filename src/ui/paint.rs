@@ -111,7 +111,7 @@ impl Screen {
         };
         let sound = home && app.sound_error.is_some() && idle;
         let status = if sound && app.status.contains("0x80070057") {
-            "Windows audio error (0x80070057)."
+            "Device unavailable"
         } else if sound && app.status.starts_with("Mic access denied") {
             "Microphone access is off."
         } else {
@@ -127,12 +127,12 @@ impl Screen {
             .child(
                 ui.label(
                     [
-                        68.,
+                        if sound { 210. } else { 68. },
                         540.,
                         if microphone {
-                            313.
+                            170.
                         } else if sound {
-                            458.
+                            310.
                         } else {
                             624.
                         },
@@ -147,22 +147,45 @@ impl Screen {
                 .text_ellipsis(),
             )
             .child(ui.button(
-                ABOUT,
+                if !app.tray_ready && !app.about {
+                    TRAY_MENU
+                } else {
+                    ABOUT
+                },
                 [707., 540., 101., 40.],
-                "\u{e946}",
-                if app.about { "Back" } else { "About" },
+                if !app.tray_ready && !app.about {
+                    "\u{e700}"
+                } else {
+                    "\u{e946}"
+                },
+                if app.about {
+                    "Back"
+                } else if !app.tray_ready {
+                    "Menu"
+                } else {
+                    "About"
+                },
                 Style::Tab(app.about),
                 idle,
             ));
         if sound {
-            page = page.child(ui.button(
-                SOUND,
-                [536., 540., 164., 40.],
-                "\u{e767}",
-                "Sound settings",
-                Style::Neutral,
-                true,
-            ));
+            page = page
+                .child(ui.button(
+                    AUDIO_HELP,
+                    [68., 540., 132., 40.],
+                    "\u{e946}",
+                    "Audio help",
+                    Style::Neutral,
+                    true,
+                ))
+                .child(ui.button(
+                    SOUND,
+                    [536., 540., 164., 40.],
+                    "\u{e767}",
+                    "Sound settings",
+                    Style::Neutral,
+                    true,
+                ));
         }
         if microphone {
             page = page.child(ui.button(
@@ -175,7 +198,7 @@ impl Screen {
             ));
         }
         if let Some(guide) = &app.audio_guide {
-            page = guide.render(page, &ui, app.session);
+            page = guide.render(page, &ui, app);
         } else if let Some(menu) = &app.language_menu {
             page = menu.render(page, &ui, app);
         }
@@ -337,7 +360,7 @@ impl Screen {
                 page = page.child(
                     ui.label(
                         [50., 473., 744., 26.],
-                        "If the device works in Windows, check your security app’s audio permissions.",
+                        "Audio help shows the next steps and can check your device without recording.",
                         13.,
                         MUTED,
                         NORMAL,
@@ -353,7 +376,7 @@ impl Screen {
             } else if mic {
                 (
                     "Microphone unavailable",
-                    "Check your input in Sound settings, then try again.",
+                    "Test the default input in Windows Settings → System → Sound.",
                 )
             } else {
                 (

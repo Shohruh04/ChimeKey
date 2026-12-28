@@ -124,6 +124,7 @@ fn resample_streams_to_the_same_clock() {
 }
 
 struct Track {
+    source: &'static str,
     device: AudioClient,
     input: AudioCaptureClient,
     bytes: Vec<u8>,
@@ -149,36 +150,49 @@ impl Track {
             && format.get_bitspersample() == 32
             && format.get_subformat().ok() == Some(SampleType::Float)
             && format.get_blockalign() as usize == 4 * format.get_nchannels() as usize;
-        let mode = StreamMode::PollingShared {
-            autoconvert: false,
-            buffer_duration_hns: 1_500_000,
+        // Keep the normal polling buffer where supported. On invalid arguments,
+        // let Windows size the buffer for the endpoint's own mix before changing
+        // formats. Never move to another device or retry a permission failure.
+        let shared = |duration, autoconvert| StreamMode::PollingShared {
+            autoconvert,
+            buffer_duration_hns: duration,
         };
-        let convert = if native {
-            match client.initialize_client(&format, Direction::Capture, mode, None) {
-                Ok(()) => false,
-                Err(WasapiError::Windows(e)) if retry_format(e.code().0 as u32) => true,
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            true
-        };
-        if convert {
-            // Some drivers reject their advertised mix. Ask the Windows shared
-            // engine to convert on the same endpoint. Never retry access denial.
-            client = device.get_iaudioclient()?;
-            let count = if dir == Direction::Capture { 1 } else { 2 };
-            format = WaveFormat::new(32, 32, SampleType::Float, RATE, count, None);
-            client
-                .initialize_client(
+        let mut convert = !native;
+        if native {
+            for duration in [1_500_000, 0] {
+                match client.initialize_client(
                     &format,
                     Direction::Capture,
-                    StreamMode::PollingShared {
-                        autoconvert: true,
-                        buffer_duration_hns: 0,
-                    },
+                    shared(duration, false),
                     None,
-                )
-                .map_err(|e| format!("Audio format: {e}"))?;
+                ) {
+                    Ok(()) => {
+                        convert = false;
+                        break;
+                    }
+                    Err(WasapiError::Windows(e)) if retry_format(e.code().0 as u32) => {
+                        drop(client);
+                        client = device.get_iaudioclient()?;
+                        convert = true;
+                        if e.code().0 as u32 != 0x80070057 {
+                            break;
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        if convert {
+            let (count, mask) = if dir == Direction::Capture {
+                (1, Some(0x4))
+            } else {
+                (2, None)
+            };
+            let original = (format.get_samplespersec(), format.get_nchannels());
+            format = WaveFormat::new(32, 32, SampleType::Float, RATE, count, mask);
+            client
+                .initialize_client(&format, Direction::Capture, shared(0, true), None)
+                .map_err(|e| format!("IAudioClient::Initialize (mix {} Hz / {} ch, shared fallback {RATE} Hz): {e}",original.0,original.1))?;
         }
         let channels = format.get_nchannels() as usize;
         let converter = Converter::new(format.get_samplespersec() as usize)?;
@@ -189,6 +203,11 @@ impl Track {
             .get_audiocaptureclient()
             .map_err(|e| format!("Audio access: {e}"))?;
         Ok(Self {
+            source: if dir == Direction::Capture {
+                "Mic"
+            } else {
+                "Computer audio"
+            },
             device: client,
             input,
             bytes: vec![0; size * 4 * channels],
@@ -285,6 +304,19 @@ fn unavailable(source: &str, error: Box<dyn Error>) -> String {
     }
 }
 
+/// Open just the source the user wants to check, without starting a stream.
+pub fn test_source(mic: bool) -> std::result::Result<(), String> {
+    let _com = crate::input::Apartment::enter().map_err(|e| e.to_string())?;
+    let (source, direction) = if mic {
+        ("Mic", Direction::Capture)
+    } else {
+        ("Computer audio", Direction::Render)
+    };
+    Track::open(direction)
+        .map(drop)
+        .map_err(|e| unavailable(source, e))
+}
+
 pub fn capture(
     mode: Mode,
     control: Arc<Control>,
@@ -320,7 +352,7 @@ pub fn capture(
             if running && paused {
                 for t in mic.iter_mut().chain(&mut output) {
                     t.device.stop_stream()?;
-                    t.poll()?;
+                    t.poll().map_err(|e| unavailable(t.source, e))?;
                     t.converter.flush(&mut t.samples)?;
                     t.device.reset_stream()?;
                     t.seen = false;
@@ -342,7 +374,9 @@ pub fn capture(
             }
             if !running {
                 for t in mic.iter_mut().chain(&mut output) {
-                    t.device.start_stream()?;
+                    t.device
+                        .start_stream()
+                        .map_err(|e| unavailable(t.source, Box::new(e)))?;
                 }
                 running = true;
                 clock = Instant::now();
@@ -350,7 +384,7 @@ pub fn capture(
                 ready.store(true, Ordering::Release);
             }
             for t in mic.iter_mut().chain(&mut output) {
-                t.poll()?;
+                t.poll().map_err(|e| unavailable(t.source, e))?;
             }
             let elapsed = (clock.elapsed().as_secs_f64() * RATE as f64) as usize;
             // Leave enough slack for WASAPI's shared-mode engine period.
@@ -363,7 +397,7 @@ pub fn capture(
         if running {
             for t in mic.iter_mut().chain(&mut output) {
                 t.device.stop_stream()?;
-                t.poll()?;
+                t.poll().map_err(|e| unavailable(t.source, e))?;
                 t.converter.flush(&mut t.samples)?;
             }
             let frames = mic

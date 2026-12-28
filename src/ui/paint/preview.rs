@@ -12,7 +12,8 @@ fn render_readme() {
                 let host = kit::hwnd(w);
                 kit::place(host, WIDTH as f32, HEIGHT as f32);
                 w.bounds_changed(cx);
-                let app = App::new(host, null_mut());
+                let mut app = App::new(host, null_mut());
+                app.tray_ready = true;
                 assert!(
                     !app.choices.is_empty(),
                     "Install the English pack before rendering."
@@ -94,6 +95,22 @@ fn render_readme() {
                     .status("Mic unavailable (0x80070057).", true)
             });
             capture(view, cx, "target/microphone-error.png");
+            APP.with_borrow_mut(|s| s.as_mut().unwrap().action(AUDIO_HELP));
+            cx.background_executor()
+                .timer(Duration::from_millis(190))
+                .await;
+            capture(view, cx, "target/audio-help.png");
+            APP.with_borrow_mut(|s| {
+                let app = s.as_mut().unwrap();
+                app.draft = "Keep this draft.".into();
+                app.preview_device_result(Err("Mic access denied.".into()));
+                assert!(app.audio_guide.is_some() && app.sound_error == Some(true));
+                app.preview_device_result(Ok(()));
+                assert!(app.audio_guide.is_none());
+                assert!(app.active.is_none() && app.sound_error.is_none() && !app.error);
+                assert_eq!(app.draft.as_ref(), "Keep this draft.");
+                app.draft = Default::default();
+            });
             // A native picker runs a nested Win32 loop. Simulate a paint and
             // a second command during the operation, without opening a dialog.
             APP.with_borrow_mut(|s| {

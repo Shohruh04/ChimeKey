@@ -56,6 +56,10 @@ const SOUND: usize = 117;
 const PRIVACY: usize = 118;
 const DISMISS_LANGUAGE: usize = 119;
 const CLOSE_GUIDE: usize = 121;
+const AUDIO_HELP: usize = 122;
+const PROBE: usize = 123;
+const COPY_APP: usize = 124;
+const TRAY_MENU: usize = 125;
 const FIRST_LANGUAGE: usize = 1000;
 const HOTKEY: i32 = 1;
 const LIVE: usize = 1;
@@ -611,10 +615,7 @@ impl App {
 
     fn action(&mut self, id: usize) {
         if self.audio_guide.is_some() {
-            if id == CLOSE_GUIDE {
-                self.audio_guide = None;
-                self.controls();
-            }
+            self.guide_action(id);
             return;
         }
         if id == LANGUAGE && self.active.is_none() && !self.awaiting_permission {
@@ -681,6 +682,15 @@ impl App {
                     self.status("There’s no transcript to copy yet.", false);
                 }
             }
+            AUDIO_HELP if self.active.is_none() => {
+                if let Some(mic) = self.sound_error {
+                    self.audio_guide = Some(dialog::Guide::help(mic));
+                    self.controls();
+                }
+            }
+            TRAY_MENU if !self.tray_ready => unsafe {
+                PostMessageW(self.session, tray::CALLBACK, 1, WM_RBUTTONUP as isize);
+            },
             SOUND | PRIVACY if self.active.is_none() => self.open_settings(id == PRIVACY),
             IMPORT if self.active.is_none() => self.import_wav(),
             SAVE if self.active.is_none() => self.save(),
@@ -807,10 +817,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                             if !app.tray_ready {
                                 app.tray_ready = tray::notify(hwnd, NIM_ADD, app.tray_tip())
                                     || tray::notify(hwnd, NIM_MODIFY, app.tray_tip());
-                                if app.tray_ready && IsIconic(app.hwnd) != 0 {
-                                    ShowWindow(app.hwnd, SW_HIDE);
+                                if app.tray_ready {
+                                    if IsIconic(app.hwnd) != 0 {
+                                        ShowWindow(app.hwnd, SW_HIDE);
+                                    }
+                                    redraw(app.hwnd);
                                 }
                             }
+                            app.poll_guide();
                             app.update_tick();
                         }
                         WM_TIMER if wp == HIDE => {

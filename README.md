@@ -32,7 +32,7 @@ The v0.1.2 installer and apps have no Windows publisher signature. Windows may s
 
 - **× hides the window.** ChimeKey stays in the tray with your draft and keyboard shortcut. A live recording stops and the transcript finishes in the background. A WAV import keeps running.
 - **Click the mint keyboard** near the clock to reopen ChimeKey. Look under **^** if the icon is hidden. Right-click it to start dictation, start a meeting, pause, change language, copy the last transcript or open settings.
-- **Start with Windows** requests approval at sign-in before starting in the tray. Recording stays off. Use the tray menu or the gear to turn startup on or off. If Windows can't display the tray icon, the window minimizes to the taskbar and retries. Choose **Quit ChimeKey** in the tray to exit completely.
+- **Start with Windows** requests approval at sign-in before starting in the tray. Recording stays off. Use the tray menu or the gear to turn startup on or off. To exit, right-click the tray icon and choose **Quit ChimeKey**. If the icon is unavailable, the window minimizes to the taskbar and retries. Reopen it and choose **Menu → Quit ChimeKey**.
 
 ## Choose how you want to write
 
@@ -66,9 +66,15 @@ Choose the spoken language, select **Import WAV** and open a mono or stereo WAV 
 
 ChimeKey checks microphone access when you start dictation or include your mic in a meeting. It requests permission when Windows offers a prompt. For desktop apps, Windows may require you to open **Mic privacy** and turn on **Microphone access** and **Let desktop apps access your microphone**. Start again when you're ready. ChimeKey never changes these settings for you.
 
-If you see **0x80070057**, Windows couldn't open the audio stream. Select **Sound settings**, choose your input and test it in Windows. For a meeting, check your default output too. If the device works there, review [Windows microphone access](https://support.microsoft.com/en-gb/windows/privacy/turn-on-app-permissions-for-your-microphone-in-windows) and ask your administrator to check your security software's audio recording rules for **ChimeKey.exe**. Keep protection on. Return to ChimeKey and select **Try again**. **Import WAV** works independently of live audio.
+**Seeing 0x80070057 even with access turned on?** Windows rejected the request to open the audio stream. The code alone can't tell you which setting caused it. ChimeKey tries the device's own mix with a Windows-selected buffer and a compatible shared format before showing this message. An explicit access denial stops the attempt.
 
-If a settings shortcut fails, an in-app guide shows the manual path. Press **Win + I** and choose **System → Sound** or **Privacy & security → Microphone**. The guide keeps the transcript in the background.
+1. Select **Audio help → Test microphone** or **Test output**. This checks the affected device without recording or saving audio. If it opens, start dictation or your meeting when you're ready.
+2. If the test fails, press **Win + I → System → Sound**. Choose your default input and run the Windows microphone test. For computer audio, test the default output. Reconnect the device if needed. Close other apps using it exclusively.
+3. Check [Windows microphone access](https://support.microsoft.com/en-gb/windows/privacy/turn-on-app-permissions-for-your-microphone-in-windows) under **Privacy & security → Microphone**. If you're running a portable or development copy, save your draft and choose **Quit ChimeKey**. Install the official Setup in its suggested folder and open ChimeKey from **Start**. Windows can [restrict a program based on its file's integrity level](https://learn.microsoft.com/en-us/windows/win32/secauthz/mandatory-integrity-control).
+4. If Windows works and ChimeKey still fails, choose **Audio help → Copy app path**. Ask IT to review the recording rights for that exact file. For example, Kaspersky Endpoint Security can apply [per-application audio rules](https://support.kaspersky.com/KESWin/11.11.0/en-US/134861.htm). An installed copy, a portable copy and an update may be treated differently. Keep protection enabled.
+5. After a permission change, save your draft, choose **Quit ChimeKey** from the tray menu and reopen the app. Select **Try again**. While live capture is unavailable, **Import WAV** can still transcribe a recording.
+
+If a Windows settings shortcut fails, the in-app guide shows the manual path and keeps your transcript visible behind it.
 
 To check a specific copy of ChimeKey, open PowerShell in the folder containing that **ChimeKey.exe** and run this command. The diagnostic uses the current terminal's permissions. Different copies and privilege levels can have different permissions.
 

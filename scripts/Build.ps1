@@ -42,6 +42,8 @@ try {
     if ($Preview) { Invoke-ChimeKeyCargo test -p chimekey --features preview --locked --release render_readme '--' --ignored }
     Invoke-ChimeKeyCargo build -p chimekey --release --locked
     if ($Package) {
+        $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
+        $releaseDir = Join-Path $targetDir 'release'
         $dir = Join-Path $root 'dist'
         New-Item -Path $dir -ItemType Directory -Force | Out-Null
         $archive = Join-Path $dir 'ChimeKey-Windows-x64.zip'
@@ -53,9 +55,9 @@ try {
         $app = Join-Path $staging 'ChimeKey.exe'
         $uninstaller = Join-Path $staging 'Uninstall.exe'
         $setup = Join-Path $dir 'ChimeKey-Setup.exe'
-        Copy-Item -LiteralPath 'target\release\chimekey.exe' -Destination $app -Force
+        Copy-Item -LiteralPath (Join-Path $releaseDir 'chimekey.exe') -Destination $app -Force
         Invoke-ChimeKeyCargo build --release --locked -p chimekey-setup
-        $stub = Get-Item -LiteralPath 'target\release\chimekey-setup.exe'
+        $stub = Get-Item -LiteralPath (Join-Path $releaseDir 'chimekey-setup.exe')
         if ($stub.VersionInfo.OriginalFilename -ne 'Uninstall.exe') { throw 'Expected the uninstaller build.' }
         Copy-Item -LiteralPath $stub.FullName -Destination $uninstaller -Force
         Set-ChimeKeySignature $app
@@ -68,7 +70,7 @@ try {
             Invoke-ChimeKeyCargo test --release --locked -p chimekey-setup --features bundle
         }
         Invoke-ChimeKeyCargo build --release --locked -p chimekey-setup --features bundle
-        $bundle = Get-Item -LiteralPath 'target\release\chimekey-setup.exe'
+        $bundle = Get-Item -LiteralPath (Join-Path $releaseDir 'chimekey-setup.exe')
         if ($bundle.VersionInfo.OriginalFilename -ne 'ChimeKey-Setup.exe') { throw 'Expected setup with a payload.' }
         Copy-Item -LiteralPath $bundle.FullName -Destination $setup -Force
         Set-ChimeKeySignature $setup

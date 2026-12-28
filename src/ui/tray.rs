@@ -152,7 +152,9 @@ pub(super) fn build_menu(app: &App) -> HMENU {
         item(
             m,
             WINDOW,
-            if open {
+            if open && !app.tray_ready {
+                "Minimize ChimeKey"
+            } else if open {
                 "Hide ChimeKey"
             } else {
                 "Open ChimeKey"
@@ -287,7 +289,7 @@ fn dispatch(app: &mut App, pick: usize) {
         }
         return;
     }
-    if app.audio_guide.is_some() && pick != WINDOW && pick != QUIT {
+    if app.audio_guide.is_some() && pick != QUIT {
         app.action(CLOSE_GUIDE);
     }
     let idle = app.active.is_none();
@@ -295,7 +297,7 @@ fn dispatch(app: &mut App, pick: usize) {
     unsafe {
         match pick {
             WINDOW if idle && IsWindowVisible(app.hwnd) != 0 && IsIconic(app.hwnd) == 0 => {
-                ShowWindow(app.hwnd, SW_HIDE);
+                app.close_to_tray();
             }
             WINDOW => show(app.hwnd),
             STOP | CANCEL if !idle => {
