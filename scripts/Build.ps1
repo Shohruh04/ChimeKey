@@ -21,10 +21,10 @@ try {
     }
     if ($Test) {
         Invoke-ChimeKeyCargo fmt --check
-        Invoke-ChimeKeyCargo clippy --locked --all-targets --no-deps -- -D warnings
+        Invoke-ChimeKeyCargo clippy --locked --all-targets --no-deps '--' -D warnings
         Invoke-ChimeKeyCargo test --locked --release
     }
-    if ($Preview) { Invoke-ChimeKeyCargo test --locked --release render_readme -- --ignored }
+    if ($Preview) { Invoke-ChimeKeyCargo test --locked --release render_readme '--' --ignored }
     Invoke-ChimeKeyCargo build --release --locked
     if ($Package) {
         $dir = Join-Path $root 'dist'

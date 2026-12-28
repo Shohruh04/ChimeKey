@@ -53,6 +53,7 @@ const AUTO: usize = 112;
 const SETTINGS: usize = 113;
 const MIC: usize = 114;
 const STARTUP: usize = 115;
+const IMPORT: usize = 116;
 const HOTKEY: i32 = 1;
 const LIVE: usize = 1;
 const UPDATES: usize = 2;
@@ -205,6 +206,7 @@ impl App {
             s.rect(473, 138, 153, 30),
             fonts.body,
         );
+        button(IMPORT, "Import WAV", 457, 231, 144, 38);
         button(COPY, "Copy", 605, 231, 91, 38);
         button(SAVE, "Save", 700, 231, 85, 38);
         let draft = add(
@@ -373,10 +375,17 @@ impl App {
         );
     }
 
+    fn importing(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|r| matches!(r.mode, Mode::Import))
+    }
+
     fn tray_tip(&self) -> &'static str {
         match &self.active {
             Some(a) if a.control.stopped() => "ChimeKey · Finishing",
             Some(a) if a.control.paused() => "ChimeKey · Meeting paused",
+            Some(_) if self.importing() => "ChimeKey · Transcribing WAV",
             Some(a) if a.mode.is_meeting() => "ChimeKey · Meeting",
             Some(_) => "ChimeKey · Dictation",
             None if self.hotkey => "ChimeKey · Hold Ctrl + Alt + Space to dictate",
@@ -398,6 +407,7 @@ impl App {
         for id in [RECORD, SAVE, COPY] {
             self.show(id, home);
         }
+        self.show(IMPORT, home && !busy);
         self.show(PAUSE, home && self.meeting && busy);
         self.show(MIC, home && self.meeting && !busy);
         unsafe {
@@ -420,6 +430,7 @@ impl App {
             }
             enabled(id, !busy);
         }
+        enabled(IMPORT, available && !busy);
         enabled(SETTINGS, !busy);
         enabled(LANGUAGE, !busy && available);
         enabled(WORDS, !busy);
@@ -443,7 +454,9 @@ impl App {
         );
         set_text(
             ctrl(self.hwnd, RECORD),
-            if busy {
+            if self.importing() {
+                "Cancel import"
+            } else if busy {
                 "Stop"
             } else if self.meeting {
                 "Start meeting"
@@ -510,25 +523,69 @@ impl App {
         } else {
             Mode::Dictation { target: None }
         };
-        self.original = window_text(ctrl(self.hwnd, DRAFT));
-        set_text(ctrl(self.hwnd, DRAFT), "");
-        self.seconds = 0;
-        self.active = Some(Recording::start(
+        self.begin(Recording::start(
             mode,
             language,
             window_text(ctrl(self.hwnd, WORDS)),
         ));
+    }
+
+    fn import_wav(&mut self) {
+        use std::os::windows::ffi::OsStringExt;
+        let Some(language) = self.choices.get(self.selected).cloned() else {
+            return;
+        };
+        let mut name = vec![0u16; 32768];
+        let filter = wide("WAV audio (*.wav)\0*.wav\0");
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.hwnd,
+            lpstrFilter: filter.as_ptr(),
+            lpstrFile: name.as_mut_ptr(),
+            nMaxFile: name.len() as u32,
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY,
+            ..Default::default()
+        };
+        if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+            return;
+        }
+        let path = std::ffi::OsString::from_wide(
+            &name[..name.iter().position(|c| *c == 0).unwrap_or(name.len())],
+        );
+        self.settings = false;
+        self.meeting = false;
+        self.begin(Recording::import(
+            path.into(),
+            language,
+            window_text(ctrl(self.hwnd, WORDS)),
+        ));
+    }
+
+    fn begin(&mut self, recording: Recording) {
+        let shortcut = recording.mode.shortcut();
+        self.original = window_text(ctrl(self.hwnd, DRAFT));
+        set_text(ctrl(self.hwnd, DRAFT), "");
+        self.seconds = 0;
+        self.active = Some(recording);
         if shortcut {
             self.show_overlay("ChimeKey    •    Getting ready…");
         }
         unsafe {
             SetTimer(self.hwnd, LIVE, 25, None);
         }
-        self.status("Getting ready…", false);
+        self.status(
+            if self.importing() {
+                "Transcribing WAV on this PC…"
+            } else {
+                "Getting ready…"
+            },
+            false,
+        );
         self.controls();
     }
 
     fn stop(&mut self, cancel: bool) {
+        let cancel = cancel || self.importing();
         if let Some(rec) = &self.active {
             if cancel {
                 rec.control.cancel()
@@ -792,6 +849,7 @@ impl App {
                     self.status("There’s no transcript to copy yet.", false);
                 }
             }
+            IMPORT if self.active.is_none() => self.import_wav(),
             SAVE => self.save(),
             CHECK => self.check(false),
             STARTUP => self.toggle_startup(send(ctrl(self.hwnd, STARTUP), BM_GETCHECK, 0, 0) == 1),
@@ -799,7 +857,14 @@ impl App {
                 let toggle = ctrl(self.hwnd, AUTO);
                 let enabled = send(toggle, BM_GETCHECK, 0, 0) == 1;
                 if updates::set_auto(enabled).is_ok() {
-                    self.status(if enabled {"Auto-update is on. Updates install while idle and start on next launch."}else{"Automatic updates are off."},false);
+                    self.status(
+                        if enabled {
+                            "Auto-update is on. Updates install while idle."
+                        } else {
+                            "Automatic updates are off."
+                        },
+                        false,
+                    );
                     self.next_check = Instant::now();
                 } else {
                     send(toggle, BM_SETCHECK, !enabled as usize, 0);
@@ -810,7 +875,7 @@ impl App {
                 msg(
                     self.hwnd,
                     &format!(
-                        "ChimeKey  {}   •   Windows preview\n\nTurn speech into text or take notes during a call.\n\nDictation\nClick Start dictation to write here. To type in another app, hold Ctrl + Alt + Space in a text box and release when done. If the field is unavailable, copy the draft here.\n\nMeeting\nAsk everyone before recording. Choose computer audio alone or include your microphone. Muting a call does not mute ChimeKey.\n\nSystem tray\nClose the window to keep your shortcut ready. Right-click the tray icon for quick actions, Start with Windows or Quit ChimeKey. Signing in never starts recording.\n\nPrivacy\nTinyASR uses your CPU. No GPU is required. Save or copy your draft before starting another session or quitting. Audio stays on your PC. Updates use GitHub.\n\ngithub.com/Shohruh04/ChimeKey",
+                        "ChimeKey  {}   •   Windows preview\n\nTurn speech into text or take notes during a call. Use Import WAV for an existing recording.\n\nDictation\nClick Start dictation to write here. To type in another app, hold Ctrl + Alt + Space in a text box and release when done. If the field is unavailable, copy the draft here.\n\nMeeting\nAsk everyone before recording. Choose computer audio alone or include your microphone. Muting a call does not mute ChimeKey.\n\nSystem tray\nClose the window to keep your shortcut ready. Right-click the tray icon for quick actions, Start with Windows or Quit ChimeKey. Signing in never starts recording.\n\nPrivacy\nTinyASR uses your CPU. No GPU is required. Save or copy your draft before starting another session or quitting. Audio stays on your PC. Updates use GitHub.\n\ngithub.com/Shohruh04/ChimeKey",
                         updates::VERSION
                     ),
                     MB_OK | MB_ICONINFORMATION,
@@ -866,6 +931,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                         | RECORD
                         | SETTINGS
                         | ABOUT
+                        | IMPORT
                         | COPY
                         | SAVE
                         | CHECK
@@ -876,6 +942,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                     return 1;
                 }
                 return DefWindowProcW(hwnd, message, wp, lp);
+            }
+            tray::CALLBACK if wp == 1 && lp as u32 == WM_RBUTTONUP => {
+                tray::menu(hwnd);
+                return 0;
             }
             WM_DESTROY => {
                 tray::notify(hwnd, NIM_DELETE, "");
@@ -914,11 +984,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
                             }
                         }
                         tray::SHOW => tray::show(hwnd),
-                        tray::CALLBACK if wp == 1 => match lp as u32 {
-                            WM_LBUTTONUP => tray::show(hwnd),
-                            WM_RBUTTONUP => tray::menu(app),
-                            _ => {}
-                        },
+                        tray::CALLBACK if wp == 1 && lp as u32 == WM_LBUTTONUP => tray::show(hwnd),
                         WM_SIZE
                             if wp == SIZE_MINIMIZED as usize
                                 && app.tray_ready

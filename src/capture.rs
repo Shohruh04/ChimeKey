@@ -46,14 +46,14 @@ pub struct Chunk {
 
 // Windows mixes each endpoint at its own channel count and sample rate.
 // Preserve filter history between packets and downsample before synchronizing.
-struct Converter {
+pub(crate) struct Converter {
     resampler: SincFixedIn<f32>,
     input: Vec<f32>,
     output: Vec<Vec<f32>>,
 }
 
 impl Converter {
-    fn new(rate: usize) -> Result<Self> {
+    pub(crate) fn new(rate: usize) -> Result<Self> {
         if !(8000..=384000).contains(&rate) {
             return Err("Unsupported sample rate".into());
         }
@@ -72,7 +72,7 @@ impl Converter {
             output,
         })
     }
-    fn push(&mut self, value: f32, samples: &mut Vec<f32>) -> Result<()> {
+    pub(crate) fn push(&mut self, value: f32, samples: &mut Vec<f32>) -> Result<()> {
         self.input.push(value);
         if self.input.len() == self.resampler.input_frames_next() {
             let (_, n) = self.resampler.process_into_buffer(
@@ -85,7 +85,7 @@ impl Converter {
         }
         Ok(())
     }
-    fn flush(&mut self, samples: &mut Vec<f32>) -> Result<()> {
+    pub(crate) fn flush(&mut self, samples: &mut Vec<f32>) -> Result<()> {
         let frames = self.resampler.input_frames_next() * 2 - self.input.len();
         for _ in 0..frames {
             self.push(0., samples)?;
@@ -229,6 +229,17 @@ fn send(
         .map_err(|_| "Recognition fell behind. Capture stopped to avoid losing more audio.".into())
 }
 
+fn unavailable(source: &str, error: Box<dyn Error>) -> String {
+    let details = error.to_string();
+    if details.contains("0x80070057") {
+        format!("{source} unavailable (0x80070057). Check Windows Sound or import a WAV.")
+    } else if details.contains("0x80070005") {
+        format!("{source} access denied. Check Windows microphone privacy settings.")
+    } else {
+        format!("{source} unavailable. {details}")
+    }
+}
+
 pub fn capture(
     mode: Mode,
     control: Arc<Control>,
@@ -241,12 +252,12 @@ pub fn capture(
             .uses_mic()
             .then(|| Track::open(Direction::Capture))
             .transpose()
-            .map_err(|e| format!("Mic unavailable. {e}"))?;
+            .map_err(|e| unavailable("Mic", e))?;
         let mut output = mode
             .is_meeting()
             .then(|| Track::open(Direction::Render))
             .transpose()
-            .map_err(|e| format!("Computer audio unavailable. {e}"))?;
+            .map_err(|e| unavailable("Computer audio", e))?;
         if control.stopped() {
             return Ok(());
         }

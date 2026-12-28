@@ -1,3 +1,4 @@
+mod wav;
 use crate::{
     capture,
     input::{Apartment, Target},
@@ -17,10 +18,11 @@ use std::{
 pub enum Mode {
     Dictation { target: Option<usize> },
     Meeting { mic: bool },
+    Import,
 }
 impl Mode {
     pub fn uses_mic(self) -> bool {
-        !matches!(self, Self::Meeting { mic: false })
+        matches!(self, Self::Dictation { .. } | Self::Meeting { mic: true })
     }
     pub fn is_meeting(self) -> bool {
         matches!(self, Self::Meeting { .. })
@@ -85,11 +87,26 @@ impl Drop for Recording {
 
 impl Recording {
     pub fn start(mode: Mode, language: Language, words: String) -> Self {
+        Self::spawn(mode, move |control, tx| {
+            run(mode, language, words, control, tx)
+        })
+    }
+
+    pub fn import(path: std::path::PathBuf, language: Language, words: String) -> Self {
+        Self::spawn(Mode::Import, move |control, tx| {
+            wav::run(&path, &language, &words, &control, tx)
+        })
+    }
+
+    fn spawn(
+        mode: Mode,
+        job: impl FnOnce(Arc<Control>, &Sender<Event>) -> Result<String, String> + Send + 'static,
+    ) -> Self {
         let control = Arc::new(Control::default());
         let worker = control.clone();
         let (tx, events) = mpsc::channel();
         thread::spawn(move || {
-            let result = run(mode, language, words, worker, &tx);
+            let result = job(worker, &tx);
             let _ = tx.send(Event::End(result));
         });
         Self {
@@ -98,6 +115,15 @@ impl Recording {
             events,
         }
     }
+}
+
+fn vocabulary(words: &str) -> Vec<&str> {
+    words
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(64)
+        .collect()
 }
 
 fn peak(samples: &[f32]) -> f32 {
@@ -116,12 +142,7 @@ fn run(
         Mode::Dictation { target: Some(hwnd) } => Target::inspect(hwnd)?,
         _ => None,
     };
-    let phrases = words
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .take(64)
-        .collect::<Vec<_>>();
+    let phrases = vocabulary(&words);
     let models = language.load()?;
     let new_decoder = || Decoder::new(&models, &language.code, &phrases);
     let mut mic = mode.uses_mic().then(new_decoder).transpose()?;

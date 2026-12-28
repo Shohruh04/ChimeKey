@@ -185,11 +185,11 @@ fn paint_button(dc: HDC, info: &DRAWITEMSTRUCT, scale: Scale, active: bool, hove
     let focused = info.itemState & ODS_FOCUS != 0 && motion::focus_visible();
     let base = match id {
         DICTATE | MEETING => TRACK,
-        COPY | SAVE | CHECK => WHITE,
+        IMPORT | COPY | SAVE | CHECK => WHITE,
         _ => PAGE,
     };
     let (mut fill, mut color) = match id {
-        RECORD if caption.starts_with("Stop") => (RED, WHITE),
+        RECORD if caption.starts_with("Stop") || caption.starts_with("Cancel") => (RED, WHITE),
         RECORD => (BLUE, WHITE),
         PAUSE | CHECK => (TRACK, INK),
         SETTINGS if active => (INK, WHITE),
@@ -261,10 +261,11 @@ fn paint_button(dc: HDC, info: &DRAWITEMSTRUCT, scale: Scale, active: bool, hove
         SETTINGS => "\u{e713}",
         DICTATE => "\u{e720}",
         MEETING => "\u{e716}",
+        IMPORT => "\u{e8e5}",
         COPY => "\u{e8c8}",
         SAVE => "\u{e74e}",
         ABOUT => "\u{e946}",
-        RECORD if caption.starts_with("Stop") => "\u{e71a}",
+        RECORD if caption.starts_with("Stop") || caption.starts_with("Cancel") => "\u{e71a}",
         RECORD if caption.ends_with("meeting") => "\u{e768}",
         RECORD => "\u{e720}",
         LANGUAGE => "\u{e774}",
@@ -478,6 +479,17 @@ fn draw(app: &App, dc: HDC) {
                 _ => "Computer audio only. Your microphone is off.",
             };
             label(39, 166, 477, 26, line, f.body, MUTED);
+        } else if app.importing() {
+            c.title("Audio", "file", f);
+            label(
+                39,
+                166,
+                504,
+                26,
+                "Reading a WAV file. Your microphone is off.",
+                f.body,
+                MUTED,
+            );
         } else {
             c.title("Voice", "typing", f);
             if app.hotkey {
@@ -510,7 +522,7 @@ fn draw(app: &App, dc: HDC) {
         }
         label(62, 232, 111, 35, "Transcript", f.lead, INK);
         label(155, 232, 73, 35, &timestamp(app.seconds), f.small, MUTED);
-        if app.active.is_some() {
+        if app.active.is_some() && !app.importing() {
             label(240, 232, 38, 35, "Mic", f.small, MUTED);
             c.meter(269, 243, app.mic_level);
             if app.meeting {
@@ -525,7 +537,12 @@ fn draw(app: &App, dc: HDC) {
                 app.mic_level.max(app.output_level),
                 app.active.is_some(),
             );
-            let (main, hint) = if paused {
+            let (main, hint) = if app.importing() {
+                (
+                    "Transcribing audio",
+                    "Your WAV file stays on this PC. Press Esc to cancel.",
+                )
+            } else if paused {
                 ("Paused", "Resume to keep transcribing.")
             } else if app.active.as_ref().is_some_and(|r| r.control.stopped()) {
                 ("Finishing up", "Your transcript will appear here.")

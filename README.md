@@ -40,6 +40,12 @@ If ChimeKey can't verify the text box, your draft stays in the app. Use **Copy**
 
 **System** includes everything playing through the default output, including other apps and notifications. **Mic** includes sound from your microphone, even if you mute yourself in the call app. These labels identify audio sources. They don't identify individual speakers. Headphones help prevent echoes.
 
+### Transcribe a recording
+
+Choose the spoken language, select **Import WAV** and open a mono or stereo WAV file (PCM or 32-bit float, up to four hours). The transcript appears in ChimeKey. Import keeps the microphone off and leaves the original file untouched.
+
+If the app reports **0x80070057** while opening a live source, check the default devices in **Windows Settings → System → Sound**. The preview has encountered this error on Windows with both microphone capture and system audio. **Import WAV** works independently of these devices.
+
 ## Languages and vocabulary
 
 Choose one spoken language per session using the globe menu. Open **Settings** (the gear) and enter names or technical terms in **Vocabulary**, separated by commas. The list lasts until you quit ChimeKey. Available languages depend on the packs installed.

@@ -26,6 +26,23 @@ fn render_readme() {
         assert!(!host.is_null());
         let app = App::new(host, s);
         assert!(!app.choices.is_empty(), "Install the English pack first");
+        let menu = tray::build_menu(&app);
+        assert!(!menu.is_null());
+        for command in [DICTATE, MEETING, IMPORT, SETTINGS, STARTUP, CHECK, ABOUT] {
+            assert_eq!(
+                GetMenuState(menu, command as u32, MF_BYCOMMAND) & (MF_GRAYED | MF_DISABLED),
+                0
+            );
+        }
+        assert_eq!(
+            GetMenuState(menu, COPY as u32, MF_BYCOMMAND) & MF_GRAYED,
+            MF_GRAYED
+        );
+        assert_eq!(
+            GetMenuState(menu, STARTUP as u32, MF_BYCOMMAND) & MF_CHECKED != 0,
+            tray::enabled()
+        );
+        DestroyMenu(menu);
         let dc = CreateCompatibleDC(null_mut());
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -45,7 +62,7 @@ fn render_readme() {
         let old = SelectObject(dc, bmp);
         draw(&app, dc);
         for id in [
-            DICTATE, MEETING, LANGUAGE, SETTINGS, RECORD, COPY, SAVE, ABOUT,
+            DICTATE, MEETING, LANGUAGE, SETTINGS, RECORD, IMPORT, COPY, SAVE, ABOUT,
         ] {
             let child = ctrl(host, id);
             let mut rect = RECT::default();

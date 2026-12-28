@@ -115,6 +115,7 @@ pub fn show(hwnd: HWND) {
         ShowWindow(hwnd, SW_RESTORE);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
+        redraw(hwnd);
     }
 }
 
@@ -131,11 +132,17 @@ fn item(menu: HMENU, id: usize, title: &str, available: bool, checked: bool) {
     }
 }
 
-pub fn menu(app: &mut App) {
+const WINDOW: usize = 1;
+const STOP: usize = 2;
+const QUIT: usize = 4;
+const CANCEL: usize = 5;
+const FIRST_LANGUAGE: usize = 1000;
+
+pub(super) fn build_menu(app: &App) -> HMENU {
     unsafe {
         let m = CreatePopupMenu();
         if m.is_null() {
-            return;
+            return m;
         }
         let open = IsWindowVisible(app.hwnd) != 0 && IsIconic(app.hwnd) == 0;
         let idle = app.active.is_none();
@@ -145,7 +152,7 @@ pub fn menu(app: &mut App) {
         };
         item(
             m,
-            1,
+            WINDOW,
             if open {
                 "Hide ChimeKey"
             } else {
@@ -154,9 +161,11 @@ pub fn menu(app: &mut App) {
             !open || idle,
             false,
         );
-        SetMenuDefaultItem(m, 1, 0);
+        SetMenuDefaultItem(m, WINDOW as u32, 0);
         sep();
-        if let Some(active) = &app.active {
+        if app.importing() {
+            item(m, CANCEL, "Cancel import", true, false);
+        } else if let Some(active) = &app.active {
             if active.mode.is_meeting() {
                 item(
                     m,
@@ -170,11 +179,12 @@ pub fn menu(app: &mut App) {
                     false,
                 );
             }
-            item(m, 2, "Stop recording", !active.control.stopped(), false);
-            item(m, 5, "Cancel recording", true, false);
+            item(m, STOP, "Stop recording", !active.control.stopped(), false);
+            item(m, CANCEL, "Cancel recording", true, false);
         } else {
             item(m, DICTATE, "Start dictation", can_start, false);
             item(m, MEETING, "Start meeting…", can_start, false);
+            item(m, IMPORT, "Import WAV…", can_start, false);
         }
         item(
             m,
@@ -187,7 +197,13 @@ pub fn menu(app: &mut App) {
         let languages = CreatePopupMenu();
         if !languages.is_null() {
             for (i, l) in app.choices.iter().enumerate() {
-                item(languages, 1000 + i, &l.name, true, i == app.selected);
+                item(
+                    languages,
+                    FIRST_LANGUAGE + i,
+                    &l.name,
+                    true,
+                    i == app.selected,
+                );
             }
             let flags = if can_start {
                 MF_POPUP
@@ -215,31 +231,64 @@ pub fn menu(app: &mut App) {
         );
         item(m, ABOUT, "About ChimeKey", idle, false);
         sep();
-        item(m, 4, "Quit ChimeKey", idle, false);
+        item(m, QUIT, "Quit ChimeKey", idle, false);
+        m
+    }
+}
+
+// TrackPopupMenu runs a nested message loop. Release APP before entering it
+// so lock, suspend, stop and progress notifications are still processed.
+pub fn menu(hwnd: HWND) {
+    let m = APP.with(|cell| {
+        let Ok(state) = cell.try_borrow() else {
+            return null_mut();
+        };
+        state.as_ref().map_or(null_mut(), build_menu)
+    });
+    if m.is_null() {
+        return;
+    }
+    unsafe {
         let mut position = POINT::default();
         GetCursorPos(&mut position);
-        SetForegroundWindow(app.hwnd);
+        SetForegroundWindow(hwnd);
         let pick = TrackPopupMenu(
             m,
             TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
             position.x,
             position.y,
             0,
-            app.hwnd,
+            hwnd,
             null(),
         ) as usize;
         DestroyMenu(m);
-        PostMessageW(app.hwnd, WM_NULL, 0, 0);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        if pick != 0 {
+            APP.with(|cell| {
+                if let Ok(mut state) = cell.try_borrow_mut()
+                    && let Some(app) = state.as_mut()
+                {
+                    dispatch(app, pick);
+                }
+            });
+        }
+    }
+}
+
+fn dispatch(app: &mut App, pick: usize) {
+    let idle = app.active.is_none();
+    let can_start = idle && !app.choices.is_empty();
+    unsafe {
         match pick {
-            1 if open && idle => {
+            WINDOW if idle && IsWindowVisible(app.hwnd) != 0 && IsIconic(app.hwnd) == 0 => {
                 ShowWindow(app.hwnd, SW_HIDE);
             }
-            1 => show(app.hwnd),
-            2 | 5 => {
-                app.stop(pick == 5);
+            WINDOW => show(app.hwnd),
+            STOP | CANCEL if !idle => {
+                app.stop(pick == CANCEL);
                 show(app.hwnd);
             }
-            4 if idle => {
+            QUIT if idle => {
                 DestroyWindow(app.hwnd);
             }
             DICTATE | MEETING if can_start => {
@@ -248,7 +297,7 @@ pub fn menu(app: &mut App) {
                 app.start(false);
             }
             STARTUP => app.toggle_startup(!enabled()),
-            AUTO => {
+            AUTO if app.update_task.is_none() => {
                 send(
                     ctrl(app.hwnd, AUTO),
                     BM_SETCHECK,
@@ -257,16 +306,24 @@ pub fn menu(app: &mut App) {
                 );
                 app.action(AUTO);
             }
-            SETTINGS | CHECK | ABOUT | SAVE => {
+            SETTINGS | CHECK | ABOUT | SAVE | IMPORT if idle => {
                 show(app.hwnd);
                 if pick == SETTINGS {
                     app.settings = false;
                 }
                 app.action(pick);
             }
-            COPY | PAUSE => app.action(pick),
-            n if n >= 1000 && n - 1000 < app.choices.len() && can_start => {
-                app.select_language(n - 1000)
+            COPY if idle => app.action(pick),
+            PAUSE
+                if app
+                    .active
+                    .as_ref()
+                    .is_some_and(|r| r.mode.is_meeting() && !r.control.stopped()) =>
+            {
+                app.action(pick)
+            }
+            n if n >= FIRST_LANGUAGE && n - FIRST_LANGUAGE < app.choices.len() && can_start => {
+                app.select_language(n - FIRST_LANGUAGE)
             }
             _ => {}
         }
