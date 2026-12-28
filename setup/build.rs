@@ -38,8 +38,14 @@ fn main() {
     }
     let mut output = String::from("pub const ASSETS:&[Asset]=&[\n");
     if bundle {
+        // The setup is self-contained except for the optional language models.
+        // Only a model's pinned source, byte count and digest enter the binary.
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
         let mut index = 100;
-        let mut append = |name: &str, source: &str, label: &str, expected: Option<&str>| {
+        let mut append = |name: &str,
+                          source: &str,
+                          label: &str,
+                          pack: Option<&serde_json::Value>| {
             let path = root.join(source);
             println!("cargo:rerun-if-changed={}", path.display());
             let bytes = fs::read(&path)
@@ -48,16 +54,42 @@ fn main() {
                 .iter()
                 .map(|x| format!("{x:02x}"))
                 .collect::<String>();
-            if let Some(expected) = expected {
-                assert_eq!(digest, expected, "Model digest mismatch for {name}");
+            if let Some(pack) = pack {
+                assert_eq!(
+                    digest,
+                    pack["sha256"].as_str().unwrap(),
+                    "Model digest mismatch for {name}"
+                );
             }
-            let file = path
-                .to_str()
-                .expect("Unicode source path")
-                .replace('\\', "/");
-            resource.append_rc_content(&format!("\n{index} RCDATA \"{file}\"\n"));
+            let (stored, url) = if label.is_empty() {
+                use flate2::{Compression, write::ZlibEncoder};
+                use std::io::Write;
+                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+                encoder.write_all(&bytes).unwrap();
+                let compressed = encoder.finish().unwrap();
+                let payload = out.join(format!("setup-{index}.zlib"));
+                fs::write(&payload, &compressed).unwrap();
+                let file = payload
+                    .to_str()
+                    .expect("Unicode source path")
+                    .replace('\\', "/");
+                resource.append_rc_content(&format!("\n{index} RCDATA \"{file}\"\n"));
+                (compressed.len(), None)
+            } else {
+                let url = pack.unwrap()["url"].as_str().unwrap();
+                assert!(
+                    url.starts_with("https://raw.githubusercontent.com/dkaraush/tinyasr/")
+                        || url.starts_with(
+                            "https://huggingface.co/TelegramMessenger/TinyASR/resolve/"
+                        )
+                );
+                assert!(
+                    url.ends_with(name) && !bytes.is_empty() && bytes.len() <= 64 * 1024 * 1024
+                );
+                (0, Some(url.to_owned()))
+            };
             output += &format!(
-                "Asset{{id:{index},name:{name:?},digest:{digest:?},size:{},label:{label:?}}},\n",
+                "Asset{{id:{index},name:{name:?},digest:{digest:?},size:{},label:{label:?},stored:{stored},url:{url:?}}},\n",
                 bytes.len()
             );
             index += 1;
@@ -89,7 +121,7 @@ fn main() {
             if !names.is_empty() {
                 count += 1;
             }
-            append(&path, &path, &names, Some(pack["sha256"].as_str().unwrap()));
+            append(&path, &path, &names, Some(&pack));
         }
         assert!(
             count > 0,

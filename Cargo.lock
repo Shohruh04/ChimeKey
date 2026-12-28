@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "chimekey"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "flate2",
  "gpui",
@@ -453,9 +453,10 @@ dependencies = [
 
 [[package]]
 name = "chimekey-setup"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
+ "flate2",
  "gpui",
  "gpui_platform_windows",
  "png",
@@ -466,6 +467,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "ureq",
  "windows 0.101.0",
  "windows-sys 0.61.2",
  "winreg",

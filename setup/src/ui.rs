@@ -49,10 +49,16 @@ const RESET: usize = 16;
 const CANCEL: usize = 17;
 const ACTION: usize = 18;
 const PACK_BASE: usize = 1100;
+const EN_RU: usize = 19;
+const UZBEK: usize = 20;
+const BOTH: usize = 21;
+const SHARED_PACK: &str = "models/en-ru-uk.tzf.gz";
+const UZBEK_PACK: &str = "models/uz.tzf.gz";
 struct Wizard {
     hwnd: HWND,
     motion: Motion,
     plan: Plan,
+    download: u64,
     job: Option<Receiver<Progress>>,
     cancel: Arc<AtomicBool>,
     target: u32,
@@ -67,6 +73,7 @@ impl Wizard {
         Self {
             hwnd,
             motion: Motion::new(),
+            download: plan.download_size(),
             plan,
             job: None,
             cancel: Default::default(),
@@ -85,6 +92,8 @@ impl Wizard {
             } else {
                 "Open ChimeKey"
             }
+        } else if self.fault.is_some() {
+            "Try again"
         } else if self.plan.remove {
             "Uninstall"
         } else if let Some(old) = &self.plan.previous {
@@ -200,7 +209,20 @@ impl Wizard {
                 }
                 _ => {}
             },
-            PACKS => self.choose_packs(),
+            PACKS => {
+                self.choose_packs();
+                self.download = self.plan.download_size();
+            }
+            EN_RU | UZBEK | BOTH => {
+                self.plan.packs.clear();
+                if id != UZBEK {
+                    self.plan.packs.insert(SHARED_PACK.into());
+                }
+                if id != EN_RU {
+                    self.plan.packs.insert(UZBEK_PACK.into());
+                }
+                self.download = self.plan.download_size();
+            }
             ACTION => {
                 if self.plan.remove
                     && message(
@@ -232,6 +254,18 @@ impl Wizard {
     fn tick(&mut self) {
         while let Some(rx) = self.job.as_ref() {
             match rx.try_recv() {
+                Ok(Progress::Download(percent, pack, bytes, size)) => {
+                    self.label = if self.cancel.load(Ordering::Acquire) {
+                        "Cancelling safely…".into()
+                    } else {
+                        format!(
+                            "Downloading {pack}  ·  {:.1} / {:.1} MB",
+                            bytes as f64 / 1e6,
+                            size as f64 / 1e6
+                        )
+                    };
+                    self.target = percent;
+                }
                 Ok(Progress::Step(percent, label)) => {
                     self.label = label.into();
                     self.target = percent;
@@ -316,7 +350,7 @@ impl Render for Wizard {
         } else {
             (
                 "Set up",
-                "Install for your Windows account. Speech recognition works offline.",
+                "Setup downloads your selection once. Speech recognition works offline.",
             )
         };
         let mut page = ui
@@ -447,27 +481,67 @@ impl Render for Wizard {
                         true,
                     ));
             } else {
+                let direct = ASSETS
+                    .iter()
+                    .filter(|a| !a.label.is_empty())
+                    .map(|a| a.name)
+                    .eq([SHARED_PACK, UZBEK_PACK]);
+                page = page.child(ui.label([56., 278., 236., 24.], "Speech packs", 15., INK, BOLD));
+                if direct {
+                    let caption = if self.download == 0 {
+                        "Already downloaded".to_owned()
+                    } else {
+                        format!("{:.1} MB to download", self.download as f64 / 1e6)
+                    };
+                    page =
+                        page.child(ui.label([56., 304., 220., 25.], caption, 14., MUTED, NORMAL));
+                    let active = if self.plan.packs.len() == 2 {
+                        BOTH
+                    } else if self.plan.packs.contains(UZBEK_PACK) {
+                        UZBEK
+                    } else {
+                        EN_RU
+                    };
+                    for (id, title, x, width) in [
+                        (EN_RU, "English + Russian", 284., 174.),
+                        (UZBEK, "Uzbek", 466., 108.),
+                        (BOTH, "Both", 582., 96.),
+                    ] {
+                        let button = ui.button(
+                            id,
+                            [x, 282., width, 42.],
+                            if active == id { "\u{e73e}" } else { "" },
+                            title,
+                            if active == id {
+                                Style::Tab(true)
+                            } else {
+                                Style::Neutral
+                            },
+                            true,
+                        );
+                        page = page.child(if active == id {
+                            button.bg(rgb(0x20423f)).border_color(rgb(0x346d62))
+                        } else {
+                            button
+                        });
+                    }
+                } else {
+                    page = page
+                        .child(
+                            ui.label([56., 304., 470., 25.], self.pack_text(), 14., MUTED, NORMAL)
+                                .overflow_hidden()
+                                .text_ellipsis(),
+                        )
+                        .child(ui.button(
+                            PACKS,
+                            [554., 282., 124., 42.],
+                            "",
+                            "Choose…",
+                            Style::Neutral,
+                            true,
+                        ));
+                }
                 page = page
-                    .child(ui.label(
-                        [56., 278., 440., 24.],
-                        "Offline speech packs",
-                        15.,
-                        INK,
-                        BOLD,
-                    ))
-                    .child(
-                        ui.label([56., 304., 470., 25.], self.pack_text(), 14., MUTED, NORMAL)
-                            .overflow_hidden()
-                            .text_ellipsis(),
-                    )
-                    .child(ui.button(
-                        PACKS,
-                        [554., 282., 124., 42.],
-                        "",
-                        "Choose…",
-                        Style::Neutral,
-                        true,
-                    ))
                     .child(ui.label(
                         [56., 358., 450., 24.],
                         "Windows preferences",
@@ -514,7 +588,7 @@ impl Render for Wizard {
                     if remove {
                         "Uninstall for this user"
                     } else {
-                        "Local installation"
+                        "Installation size"
                     },
                     15.,
                     INK,
@@ -526,7 +600,7 @@ impl Render for Wizard {
                         "No changes to other Windows accounts".into()
                     } else {
                         format!(
-                            "{:.1} MB   ·   Administrator approval required",
+                            "{:.1} MB on disk   ·   Administrator required",
                             self.plan.size() as f64 / 1e6
                         )
                     },
@@ -635,12 +709,7 @@ fn render_setup() {
             plan.root = r"C:\Program Files\ChimeKey".into();
             plan.links = [true, false];
             plan.startup = false;
-            plan.packs = ASSETS
-                .iter()
-                .filter(|a| !a.label.is_empty())
-                .filter(|a| matches!(a.name, "models/en-ru-uk.tzf.gz" | "models/uz.tzf.gz"))
-                .map(|a| a.name.to_owned())
-                .collect();
+            plan.packs = [SHARED_PACK.to_owned()].into_iter().collect();
             cx.new(|_| Wizard::new(h, plan))
         });
         cx.spawn(async move |cx| {
@@ -649,6 +718,25 @@ fn render_setup() {
                 .timer(std::time::Duration::from_millis(220))
                 .await;
             capture(view, cx, "../docs/setup.png");
+            if [SHARED_PACK, UZBEK_PACK]
+                .iter()
+                .all(|name| ASSETS.iter().any(|a| a.name == *name))
+            {
+                view.update(cx, |v, _, cx| {
+                    let first = v.download;
+                    assert!(first > 0);
+                    v.click(UZBEK, cx);
+                    let second = v.download;
+                    assert_eq!(v.plan.packs.len(), 1);
+                    assert!(v.plan.packs.contains(UZBEK_PACK));
+                    v.click(BOTH, cx);
+                    assert_eq!(v.download, first + second);
+                    assert_eq!(v.plan.packs.len(), 2);
+                    v.click(EN_RU, cx);
+                    assert_eq!(v.download, first);
+                })
+                .unwrap();
+            }
             view.update(cx, |v, _, cx| {
                 v.plan.remove = true;
                 cx.notify();

@@ -8,23 +8,29 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 use tempfile::{Builder, NamedTempFile};
+#[cfg(feature = "bundle")]
+use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::{
     Foundation::{ERROR_DIR_NOT_EMPTY, ERROR_SHARING_VIOLATION},
     Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
-    System::LibraryLoader::*,
 };
 
 include!("../files.rs");
 
 pub struct Asset {
+    #[cfg_attr(not(feature = "bundle"), allow(dead_code))]
     pub id: u16,
     pub name: &'static str,
     pub digest: &'static str,
     pub size: usize,
     pub label: &'static str,
+    #[cfg_attr(not(feature = "bundle"), allow(dead_code))]
+    pub stored: usize,
+    pub url: Option<&'static str>,
 }
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
+#[cfg(feature = "bundle")]
 impl Asset {
     pub fn bytes(&self) -> Result<&'static [u8]> {
         unsafe {
@@ -35,7 +41,7 @@ impl Asset {
                 std::ptr::without_provenance(10),
             );
             ensure!(
-                !res.is_null() && SizeofResource(module, res) as usize == self.size,
+                !res.is_null() && SizeofResource(module, res) as usize == self.stored,
                 "Setup is incomplete. Get a fresh copy."
             );
             let handle = LoadResource(module, res);
@@ -43,7 +49,7 @@ impl Asset {
             let data = LockResource(handle);
             ensure!(!data.is_null(), "Could not read the installer payload.");
             // Read-only RCDATA belongs to the current executable for its lifetime.
-            Ok(std::slice::from_raw_parts(data.cast(), self.size))
+            Ok(std::slice::from_raw_parts(data.cast(), self.stored))
         }
     }
 }
@@ -148,17 +154,96 @@ pub fn verify(path: &Path, expected: &str) -> Result<bool> {
         == expected)
 }
 
-pub fn stage(dir: &Path, asset: &Asset, cancel: &impl Fn() -> Result<()>) -> Result<NamedTempFile> {
+pub type OpenPack = fn(&Asset) -> Result<Box<dyn Read>>;
+
+#[cfg(feature = "bundle")]
+pub fn open_pack(asset: &Asset) -> Result<Box<dyn Read>> {
+    use std::time::Duration;
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+
+    let url = asset.url.context("No download source for this pack.")?;
+    let config = ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(if url.starts_with("https://raw.githubusercontent.com/") {
+            0
+        } else {
+            3
+        })
+        .timeout_connect(Some(Duration::from_secs(12)))
+        .timeout_per_read(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(300)))
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build();
+    let agent: ureq::Agent = config.into();
+    let response = agent
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .call()
+        .map_err(|_| {
+            anyhow::anyhow!("Check your internet connection and try again, or use the offline ZIP.")
+        })?;
+    ensure!(
+        response.status().as_u16() == 200,
+        "Speech pack unavailable. Retry or use the offline ZIP."
+    );
+    Ok(Box::new(response.into_body().into_reader()))
+}
+
+#[cfg(not(feature = "bundle"))]
+pub fn open_pack(_: &Asset) -> Result<Box<dyn Read>> {
+    bail!("The uninstaller cannot download packs.")
+}
+
+pub fn stage(
+    dir: &Path,
+    asset: &Asset,
+    open: OpenPack,
+    cancel: &impl Fn() -> Result<()>,
+    mut progress: impl FnMut(u64),
+) -> Result<NamedTempFile> {
+    cancel()?;
+    let mut src: Box<dyn Read> = if asset.url.is_some() {
+        open(asset)?
+    } else {
+        #[cfg(feature = "bundle")]
+        {
+            Box::new(flate2::read::ZlibDecoder::new(asset.bytes()?))
+        }
+        #[cfg(not(feature = "bundle"))]
+        {
+            bail!("The uninstaller has no application payload.")
+        }
+    };
     let mut file = Builder::new().prefix(".chimekey-new-").tempfile_in(dir)?;
-    for chunk in asset.bytes()?.chunks(512 * 1024) {
+    let mut written = 0;
+    let mut chunk = [0; 64 * 1024];
+    loop {
         cancel()?;
-        file.write_all(chunk)?;
+        let n = src
+            .read(&mut chunk)
+            .context("Transfer interrupted. Try again.")?;
+        if n == 0 {
+            break;
+        }
+        ensure!(
+            n <= asset.size - written,
+            "Unexpected file size. Nothing was installed."
+        );
+        file.write_all(&chunk[..n])?;
+        written += n;
+        progress(written as u64);
     }
+    cancel()?;
+    ensure!(written == asset.size, "Incomplete file. Try again.");
     file.as_file().sync_all()?;
     ensure!(
         verify(file.path(), asset.digest)?,
-        "{} failed verification. Get a fresh installer.",
-        asset.name
+        "File verification failed. Nothing was installed."
     );
     Ok(file)
 }

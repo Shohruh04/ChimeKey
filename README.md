@@ -12,21 +12,21 @@
 
 ## Install on Windows
 
-1. Download **ChimeKey-Setup.exe** from this repository's [Releases](https://github.com/Shohruh04/ChimeKey/releases/latest). Check the download before opening it. Setup includes the offline speech packs.
-2. Keep **Program Files\ChimeKey** for a new installation. Select **Choose…** to change languages. Keep at least one speech pack selected.
-3. Choose your shortcuts and whether to **Start with Windows**. Select **Install**, then **Open ChimeKey**.
+1. Download **ChimeKey-Setup.exe** from [Releases](https://github.com/Shohruh04/ChimeKey/releases/latest). Check the download before opening it. Setup includes the app, voice detector and uninstaller.
+2. Keep **Program Files\ChimeKey** for a new installation. Select **English + Russian** (one shared pack, 33.4 MB), **Uzbek** (34.2 MB) or **Both** (67.6 MB). Setup shows the additional download and the space needed on disk.
+3. Choose your shortcuts and whether to **Start with Windows**. Select **Install** while connected to the internet. Setup downloads and verifies your chosen speech packs. Select **Open ChimeKey**. You can now dictate and transcribe meetings offline.
 
-The v0.1.2 installer and apps have no Windows publisher signature. Windows may show an unknown publisher warning. To check a download, run `Get-FileHash .\ChimeKey-Setup.exe -Algorithm SHA256` in the download folder and compare the result with **ChimeKey-Setup.exe.sha256** on the same release. If the values differ, do not run it.
+The v0.1.3 installer and apps have no Windows publisher signature. Windows may show an unknown publisher warning. To check a download, run `Get-FileHash .\ChimeKey-Setup.exe -Algorithm SHA256` in the download folder and compare the result with **ChimeKey-Setup.exe.sha256** on the same release. If the values differ, do not run it.
 
 **Administrator approval** is requested when you open Setup, ChimeKey or the uninstaller, including when you start the portable app. Canceling the Windows prompt stops that launch. A process already running with administrator rights continues without a second prompt. Windows registers shortcuts and startup for the account running Setup. Use a protected installation folder. Administrator approval does not override microphone privacy settings or your organization's policies.
 
 ![ChimeKey Setup with a folder picker, offline languages and three optional Windows shortcuts and startup controls](docs/setup.png)
 
-**Already using ChimeKey?** Save your draft and select **Quit ChimeKey** from the tray. Reopen Setup to update, restore missing files or change speech packs. Setup recognizes the original 0.1.0 preview in its default folder. If your files differ, keep a copy and use an empty folder.
+**Already using ChimeKey?** Save your draft and select **Quit ChimeKey** from the tray. Reopen Setup to update, restore missing files or change speech packs. Choose **Both** to keep English and Russian when adding Uzbek. Verified, unchanged packs are reused. If a download fails, check your connection and select **Try again**. Your existing installation stays in place. Setup recognizes the original 0.1.0 preview in its default folder. If your files differ, keep a copy and use an empty folder.
 
 **To remove ChimeKey**, go to **Windows Settings → Apps → Installed apps → ChimeKey → Uninstall**. Review the [removal screen](docs/uninstall.png) and choose whether to clear your auto-update preference. Saved transcripts, edited files and unrelated files stay in place.
 
-**Portable ZIP** users can extract the entire archive and open **ChimeKey.exe** next to the **models** folder. To remove that copy, turn off **Start with Windows**, quit from the tray and remove its extracted files.
+**Need an offline copy?** The [portable ZIP](https://github.com/Shohruh04/ChimeKey/releases/latest/download/ChimeKey-Windows-x64.zip) includes both speech packs. Extract the entire archive and open **ChimeKey.exe** next to the **models** folder. To remove that copy, turn off **Start with Windows**, quit from the tray and remove its extracted files.
 
 ## Keep ChimeKey a click away
 
@@ -94,6 +94,7 @@ Open **Settings** (the gear) and enter names or technical terms in **Vocabulary*
 
 ## Privacy and updates
 
+- Setup retrieves selected speech packs from the [pinned TinyASR files](scripts/models.json) on GitHub over HTTPS. It checks their size and SHA-256 before changing an installation. The download contains model data. Your microphone stays off during setup.
 - Audio stays on your computer. ChimeKey does not save audio recordings or send speech to a transcription service.
 - Copy or save important text before a new session or before quitting the app. ChimeKey keeps no automatic transcript history.
 - In **Settings**, **Check for updates** contacts GitHub. **Auto-update** is optional. It checks on launch and daily while the app is running. Installation waits for recording to finish. Choose **Quit ChimeKey** in the tray, then reopen it to use the new version.

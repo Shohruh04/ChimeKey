@@ -38,7 +38,7 @@ fn rollback_file_edits() {
 #[cfg(feature = "bundle")]
 mod lifecycle {
     use super::*;
-    use std::{os::windows::fs::OpenOptionsExt, sync::mpsc::channel};
+    use std::{io::Read, os::windows::fs::OpenOptionsExt, sync::mpsc::channel};
     fn isolated() -> Result<(tempfile::TempDir, RegKey, Locations)> {
         let dir = tempfile::Builder::new().prefix("CK setup Å-").tempdir()?;
         let base = dir.path();
@@ -56,24 +56,103 @@ mod lifecycle {
         };
         Ok((dir, keys, paths))
     }
+    fn fixture(asset: &files::Asset) -> Result<Box<dyn io::Read>> {
+        Ok(Box::new(fs::File::open(Path::new("..").join(asset.name))?))
+    }
+
     fn run(plan: &Plan) -> Result<bool> {
         let (tx, _rx) = channel();
-        plan.run(&tx, &Arc::new(AtomicBool::new(false)))
+        plan.run_with(&tx, &Arc::new(AtomicBool::new(false)), fixture)
     }
+
+    #[test]
+    fn interrupted_or_corrupt_download_does_not_commit() -> Result<()> {
+        let (_dir, _keys, paths) = isolated()?;
+        let plan = Plan::new(paths.clone(), false)?;
+        let (tx, _rx) = channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        for open in [
+            (|_| anyhow::bail!("offline")) as files::OpenPack,
+            |_| Ok(Box::new(io::empty())),
+            |a| Ok(Box::new(io::repeat(0).take(a.size as u64 + 1))),
+            |a| Ok(Box::new(io::repeat(0).take(a.size as u64))),
+        ] {
+            assert!(plan.run_with(&tx, &flag, open).is_err());
+            assert!(!plan.root.exists());
+            assert!(paths.read()?.is_none() && paths.startup()?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_selected_packs_download_and_verified_packs_are_reused() -> Result<()> {
+        let (_dir, _keys, paths) = isolated()?;
+        let mut plan = Plan::new(paths.clone(), false)?;
+        let available: Vec<_> = ASSETS.iter().filter(|a| a.url.is_some()).collect();
+        assert!(!available.is_empty());
+        assert_eq!(plan.packs.len(), 1);
+        for a in &available {
+            assert_eq!(a.stored, 0);
+            assert!(a.bytes().is_err());
+        }
+        let chosen = available.last().unwrap();
+        plan.packs = [chosen.name.to_owned()].into_iter().collect();
+        assert_eq!(plan.download_size(), chosen.size as u64);
+        run(&plan)?;
+        for asset in &available {
+            assert_eq!(
+                plan.root.join(asset.name).exists(),
+                asset.name == chosen.name
+            );
+        }
+        let repair = Plan::new(paths.clone(), false)?;
+        assert_eq!(repair.download_size(), 0);
+        assert_eq!(repair.packs, plan.packs);
+        let (tx, _rx) = channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        repair.run_with(&tx, &flag, |_| panic!("repair must work offline"))?;
+        if available.len() > 1 {
+            let mut change = Plan::new(paths.clone(), false)?;
+            change.packs.insert(available[0].name.to_owned());
+            assert_eq!(change.download_size(), available[0].size as u64);
+            assert!(
+                change
+                    .run_with(&tx, &flag, |_| anyhow::bail!("offline"))
+                    .is_err()
+            );
+            assert_eq!(paths.read()?, change.previous);
+            assert!(files::verify(&plan.root.join(chosen.name), chosen.digest)?);
+            assert!(!plan.root.join(available[0].name).exists());
+        }
+        fs::remove_file(plan.root.join(chosen.name))?;
+        assert_eq!(repair.download_size(), chosen.size as u64);
+        run(&repair)?;
+        assert!(files::verify(&plan.root.join(chosen.name), chosen.digest)?);
+        run(&Plan::new(paths, true)?)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "downloads real speech packs and verifies each in a temporary directory"]
+    fn live_pack_downloads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut count = 0;
+        for asset in ASSETS.iter().filter(|a| a.url.is_some()) {
+            let file = files::stage(dir.path(), asset, files::open_pack, &|| Ok(()), |_| {})?;
+            assert_eq!(file.as_file().metadata()?.len(), asset.size as u64);
+            println!("Verified {} ({} bytes)", asset.label, asset.size);
+            count += 1;
+        }
+        assert!(count > 0);
+        Ok(())
+    }
+
     #[test]
     fn install_repair_change_and_uninstall() -> Result<()> {
         let _apartment = platform::Apartment::new()?;
         let (_dir, _keys, paths) = isolated()?;
         let mut plan = Plan::new(paths.clone(), false)?;
-        for pack in ASSETS
-            .iter()
-            .filter(|a| matches!(a.name, "models/en-ru-uk.tzf.gz" | "models/uz.tzf.gz"))
-        {
-            assert!(plan.packs.contains(pack.name));
-        }
-        if plan.packs.len() > 1 {
-            plan.packs.remove("models/uz.tzf.gz");
-        }
+        assert_eq!(plan.packs.len(), 1);
         plan.startup = true;
         plan.links = [true, true];
         let exe = plan.root.join("ChimeKey.exe");

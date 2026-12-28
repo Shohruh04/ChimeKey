@@ -114,6 +114,7 @@ pub struct Plan {
 
 pub enum Progress {
     Step(u32, &'static str),
+    Download(u32, &'static str, u64, usize),
     Done(Result<bool, String>),
 }
 
@@ -167,16 +168,13 @@ impl Plan {
             }
         }
         if packs.is_empty() {
-            packs.extend(
-                ASSETS
-                    .iter()
-                    .filter(|a| matches!(a.name, "models/en-ru-uk.tzf.gz" | "models/uz.tzf.gz"))
-                    .map(|a| a.name.to_owned()),
-            );
-            if packs.is_empty()
-                && let Some(asset) = ASSETS.iter().find(|a| !a.label.is_empty())
+            // Start with one shared English/Russian pack. A repair keeps the user's selection.
+            if let Some(asset) = ASSETS
+                .iter()
+                .find(|a| a.name == "models/en-ru-uk.tzf.gz")
+                .or_else(|| ASSETS.iter().find(|a| !a.label.is_empty()))
             {
-                packs.insert(asset.name.into());
+                packs.insert(asset.name.to_owned());
             }
         }
         Ok(Self {
@@ -196,6 +194,25 @@ impl Plan {
         ASSETS
             .iter()
             .filter(|a| a.label.is_empty() || self.packs.contains(a.name))
+            .map(|a| a.size as u64)
+            .sum()
+    }
+
+    fn installed_pack(&self, asset: &files::Asset) -> bool {
+        asset.url.is_some()
+            && self
+                .previous
+                .as_ref()
+                .and_then(|old| old.files.get(asset.name))
+                .is_some_and(|digest| digest == asset.digest)
+    }
+
+    // The estimate is for the selection screen. A repair rechecks the actual bytes.
+    pub fn download_size(&self) -> u64 {
+        ASSETS
+            .iter()
+            .filter(|a| a.url.is_some() && self.packs.contains(a.name))
+            .filter(|a| !(self.installed_pack(a) && self.root.join(a.name).is_file()))
             .map(|a| a.size as u64)
             .sum()
     }
@@ -385,6 +402,15 @@ impl Plan {
     }
 
     pub fn run(&self, tx: &Sender<Progress>, cancel: &Arc<AtomicBool>) -> Result<bool> {
+        self.run_with(tx, cancel, files::open_pack)
+    }
+
+    fn run_with(
+        &self,
+        tx: &Sender<Progress>,
+        cancel: &Arc<AtomicBool>,
+        open: files::OpenPack,
+    ) -> Result<bool> {
         let _com = platform::Apartment::new()?;
         let progress = |value, label| {
             let _ = tx.send(Progress::Step(value, label));
@@ -411,27 +437,11 @@ impl Plan {
         };
         let mut clean = true;
         if !self.remove {
-            changes.directory(root.parent().unwrap())?;
-            changes.directory(root)?;
-            let total = self.size();
-            let mut bytes = 0;
             for asset in ASSETS
                 .iter()
                 .filter(|a| a.label.is_empty() || self.packs.contains(a.name))
             {
-                progress(
-                    8 + (bytes * 52 / total) as u32,
-                    if asset.name.starts_with("models/") {
-                        "Verifying offline speech packs"
-                    } else {
-                        "Verifying application files"
-                    },
-                );
-                let new = files::stage(root, asset, &check)
-                    .with_context(|| format!("Could not prepare {}", asset.name))?;
-                staged.push((asset.name, new));
                 receipt.files.insert(asset.name.into(), asset.digest.into());
-                bytes += asset.size as u64;
             }
         }
         let mut owned = BTreeSet::new();
@@ -439,9 +449,9 @@ impl Plan {
         if let Some(old) = &self.previous {
             for (i, (name, digest)) in old.files.iter().enumerate() {
                 check()?;
-                let start = if self.remove { 8 } else { 60 };
+                let end = if self.remove { 76 } else { 18 };
                 progress(
-                    start + ((76 - start) * i as u32 / old.files.len() as u32),
+                    8 + ((end - 8) * i as u32 / old.files.len() as u32),
                     "Checking installed files",
                 );
                 ensure!(files::allowed(name), "Unexpected file entry.");
@@ -467,6 +477,50 @@ impl Plan {
                     );
                     clean = false;
                 }
+            }
+        }
+        if !self.remove {
+            changes.directory(root.parent().unwrap())?;
+            changes.directory(root)?;
+            let total = self.size();
+            let mut bytes = 0;
+            for asset in ASSETS
+                .iter()
+                .filter(|a| a.label.is_empty() || self.packs.contains(a.name))
+            {
+                check()?;
+                if self.installed_pack(asset) && owned.contains(asset.name) {
+                    // Already verified against both the receipt and the pinned digest.
+                    bytes += asset.size as u64;
+                    continue;
+                }
+                let mut last = (0, 0);
+                let mut update = |done: u64| {
+                    let value = 18 + ((bytes + done) * 57 / total) as u32;
+                    let marker = (value, done / (512 * 1024));
+                    if marker != last || done == asset.size as u64 {
+                        if asset.url.is_some() {
+                            let _ =
+                                tx.send(Progress::Download(value, asset.label, done, asset.size));
+                        } else {
+                            progress(value, "Unpacking application files");
+                        }
+                        last = marker;
+                    }
+                };
+                update(0);
+                let new = files::stage(root, asset, open, &check, update).with_context(|| {
+                    format!(
+                        "Could not prepare {}",
+                        if asset.label.is_empty() {
+                            asset.name
+                        } else {
+                            asset.label
+                        }
+                    )
+                })?;
+                staged.push((asset.name, new));
+                bytes += asset.size as u64;
             }
         }
         for (name, _) in &staged {
