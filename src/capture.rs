@@ -23,20 +23,33 @@ const RATE: usize = tinyasr::SAMPLE_RATE as usize;
 const STEP: usize = RATE / 10;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+/// Negotiate exactly the same endpoints as a meeting without calling Start
+/// or reading a single audio packet. Bits 0 and 1 indicate failed sources.
+pub fn check_endpoints() -> u8 {
+    let Ok(_com) = crate::input::Apartment::enter() else {
+        eprintln!("Audio check: COM initialization failed.");
+        return 4;
+    };
+    let mut failed = 0;
+    for (direction, source, flag) in [
+        (Direction::Capture, "Microphone", 1),
+        (Direction::Render, "Computer audio", 2),
+    ] {
+        match Track::open(direction) {
+            Ok(_) => eprintln!("{source}: ready"),
+            Err(e) => {
+                eprintln!("{source}: {e}");
+                failed |= flag;
+            }
+        }
+    }
+    failed
+}
+
 #[test]
 #[ignore = "requires Windows input and playback devices"]
 fn check_endpoint_formats() {
-    let _com = crate::input::Apartment::enter().unwrap();
-    // Negotiate shared mode only. Never start a stream or read audio in this test.
-    let mut errors = Vec::new();
-    for direction in [Direction::Capture, Direction::Render] {
-        let source = format!("{direction:?}");
-        match Track::open(direction) {
-            Ok(_) => eprintln!("{source} ready"),
-            Err(e) => errors.push(format!("{source}: {e:?}")),
-        }
-    }
-    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(check_endpoints(), 0);
 }
 
 pub struct Chunk {

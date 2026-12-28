@@ -278,6 +278,17 @@ mod tests {
         assert_eq!(fs::read(&exe).unwrap(), bytes);
         fs::remove_file(exe).unwrap();
         fs::remove_file(backup).unwrap();
+        // Windows can still report a deleted executable in the directory
+        // until the last reader releases its handle.
+        for delay in [10, 20, 40, 80, 160, 320, 640] {
+            match fs::remove_dir(&folder) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                Err(e) => panic!("Could not clean up the update test: {e}"),
+            }
+        }
         fs::remove_dir(folder).unwrap();
     }
 

@@ -16,5 +16,11 @@ fn main() {
     if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
         return;
     }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--check-audio")
+    {
+        std::process::exit(capture::check_endpoints().into());
+    }
     ui::run();
 }

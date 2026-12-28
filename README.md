@@ -64,6 +64,14 @@ ChimeKey checks microphone access when you start dictation or include your mic i
 
 If you see **0x80070057**, Windows couldn't open the audio stream. Select **Sound settings**, choose your input and test it in Windows. For a meeting, check your default output too. If the device works there, review [Windows microphone access](https://support.microsoft.com/en-gb/windows/privacy/turn-on-app-permissions-for-your-microphone-in-windows) and ask your administrator to check your security software's audio recording rules for **ChimeKey.exe**. Keep protection on. Return to ChimeKey and select **Try again**. **Import WAV** works independently of live audio.
 
+To check a specific copy of ChimeKey, open PowerShell in the folder containing that **ChimeKey.exe** and run this command. Different copies can have different permissions.
+
+```powershell
+.\ChimeKey.exe --check-audio 2>&1 | Out-String
+```
+
+The check opens the default microphone and computer audio separately. It never starts a stream, reads sound or saves a recording. **Ready** means Windows accepted the connection. An error tells you which source failed. The exit code is 0 for both ready, 1 for microphone failure, 2 for computer audio failure, 3 for both, or 4 if Windows audio initialization could not begin.
+
 ## Languages and vocabulary
 
 Choose one spoken language per session using the globe menu. Open **Settings** (the gear) and enter names or technical terms in **Vocabulary**, separated by commas. The list lasts until you quit ChimeKey. Available languages depend on the packs installed.
